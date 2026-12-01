@@ -124,6 +124,11 @@ def _is_attention_kernel(key: str) -> bool:
         or "cutlass3x" in key
         or "(anonymous namespace)::" in key
         or key.startswith("fmha_")
+        # trtllm-gen (fmhaSm100*Kernel_*, its multi-CTA reduction) and the CuTe DSL MLA decode kernels
+        or key.startswith("fmhaSm")
+        or "fmhaReduction" in key
+        or "MlaDecode" in key
+        or "fmha" in key.lower()
     )
 
 
@@ -285,7 +290,7 @@ def _cudnn_paged_inputs(graph, args, q_lens, kv_lens, k_pool, v_pool, table):
     return k, v, kwargs, pack, bind_o, (t["q_off"] if thd else None)
 
 
-def setup_cudnn(args, dtype, oss=False, auto=False):
+def setup_cudnn(args, dtype, oss=False, auto=False, best=False):
     import cudnn
 
     b, hq, hkv = args.batch_size, args.num_q_heads, args.num_kv_heads
@@ -293,7 +298,7 @@ def setup_cudnn(args, dtype, oss=False, auto=False):
     sq, skv = args.q_tokens, args.kv_len
 
     if args.kv_cache_dtype == "fp8_e4m3":
-        return setup_cudnn_fp8(args, cudnn, oss=oss, auto=auto)
+        return setup_cudnn_fp8(args, cudnn, oss=oss, auto=auto, best=best)
 
     # Allocate (B, S, H, D) and transpose to the logical (B, H, S, D) the graph
     # takes. Same logical tensor either way — only the physical stride order
@@ -365,7 +370,7 @@ def setup_cudnn(args, dtype, oss=False, auto=False):
     graph.validate()
     graph.build_operation_graph()
     modes = [cudnn.heur_mode.OPENSOURCE] if oss else [cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK]
-    if not (oss or auto):
+    if not (oss or auto or best):
         _deselect_frost_sdpa(graph)
     graph.create_execution_plans(modes)
     graph.check_support()
@@ -381,11 +386,36 @@ def setup_cudnn(args, dtype, oss=False, auto=False):
     def fn():
         graph.execute(variant_pack, workspace, handle=handle)
 
+    if best:
+        fn, name = _best_plan(graph, variant_pack, handle)
+        return fn, f"cudnn_best plan={name}"
+
     if oss:
         return fn, f"cudnn_oss plan={_require_python_oss_plan(graph)}"
     if auto:
         return fn, f"cudnn_auto plan={_built_plan_name(graph)}"
     return fn, f"cudnn {cudnn.backend_version_string()} plan={_built_plan_name(graph)}"
+
+
+def _best_plan(graph, variant_pack, handle, max_plans=8):
+    """The fastest of the graph's first ``max_plans`` candidates (FROST and backend), each built and timed; a candidate that
+    fails to build or run is skipped. Returns its runner and plan name."""
+    timed = []
+    for i in range(min(len(graph.plans), max_plans)):
+        try:
+            graph.select_plan(i)
+            graph.build_plans()
+            ws = torch.empty(max(graph.get_workspace_size(), 1), device="cuda", dtype=torch.uint8)
+            timed.append((time_fn(lambda ws=ws: graph.execute(variant_pack, ws, handle=handle), 2, 5), i))
+        except Exception:  # noqa: BLE001 -- a candidate that cannot serve this case is not the best one
+            continue
+    if not timed:
+        raise NotImplementedError("cudnn_best: no candidate plan builds")
+    i = min(timed)[1]
+    graph.select_plan(i)
+    graph.build_plans()
+    ws = torch.empty(max(graph.get_workspace_size(), 1), device="cuda", dtype=torch.uint8)
+    return (lambda: graph.execute(variant_pack, ws, handle=handle)), f"{_built_plan_name(graph)} of {len(timed)}"
 
 
 def _deselect_frost_sdpa(graph):
@@ -430,6 +460,11 @@ def setup_cudnn_oss(args, dtype):
     return setup_cudnn(args, dtype, oss=True)
 
 
+def setup_cudnn_best(args, dtype):
+    os.environ["CUDNN_FRONTEND_ENABLE_FROST_ENGINES"] = "1"
+    return setup_cudnn(args, dtype, best=True)
+
+
 def setup_cudnn_auto(args, dtype):
     """cuDNN frontend default dispatch: the plan the heuristics rank first for a user, with no engine deselected or
     pinned. The FROST opt-in is cleared so graduated FROST rows compete through placement, as in production."""
@@ -446,7 +481,7 @@ def _make_fp8_input(shape):
     return tensor
 
 
-def setup_cudnn_fp8(args, cudnn, oss=False, auto=False):
+def setup_cudnn_fp8(args, cudnn, oss=False, auto=False, best=False):
     """FP8 attention graph (q/k/v e4m3 with unit descales) for the fp8-KV axis."""
     b, hq, hkv = args.batch_size, args.num_q_heads, args.num_kv_heads
     dqk, dvo = args.head_dim_qk, args.head_dim_vo
@@ -524,7 +559,7 @@ def setup_cudnn_fp8(args, cudnn, oss=False, auto=False):
     graph.validate()
     graph.build_operation_graph()
     modes = [cudnn.heur_mode.OPENSOURCE] if oss else [cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK]
-    if not (oss or auto):
+    if not (oss or auto or best):
         _deselect_frost_sdpa(graph)
     graph.create_execution_plans(modes)
     graph.check_support()
@@ -540,6 +575,10 @@ def setup_cudnn_fp8(args, cudnn, oss=False, auto=False):
 
     def fn():
         graph.execute(variant_pack, workspace, handle=handle)
+
+    if best:
+        fn, name = _best_plan(graph, variant_pack, handle)
+        return fn, f"cudnn_best plan={name}"
 
     if oss:
         return fn, f"cudnn_oss fp8 plan={_require_python_oss_plan(graph)}"
@@ -723,6 +762,151 @@ def setup_flashinfer(args, dtype, fi_backend=None):
         wrapper.run(q_gpu, kv_cache)
 
     return fn, f"flashinfer prefill-paged backend={getattr(wrapper, '_backend', fi_backend)}"
+
+
+def _trtllm_scale_dtypes(args, dtype):
+    """FP8 KV runs FP8 Q as the serving stacks hand trtllm-gen (unit scales, BF16 O); 16-bit KV keeps Q / O in ``dtype``."""
+    fp8 = args.kv_cache_dtype == "fp8_e4m3"
+    return (torch.float8_e4m3fn if fp8 else dtype), (torch.float8_e4m3fn if fp8 else dtype)
+
+
+def setup_trtllm_gen(args, dtype, mla_backend="trtllm-gen"):
+    """The FlashInfer entry points vLLM / SGLang call on SM10x: trtllm-gen paged decode / MTP / context over vLLM's
+    [pages, 2, kv heads, page, d] HND pool, trtllm-gen (or CuTe DSL) absorbed-MLA decode over the [pages, 1, page, 576]
+    latent pool, and trtllm-gen ragged DeepSeek prefill (d192 / 128) over contiguous K / V."""
+    import flashinfer
+
+    b, hq, hkv = args.batch_size, args.num_q_heads, args.num_kv_heads
+    dqk, dvo = args.head_dim_qk, args.head_dim_vo
+    q_dtype, kv_dtype = _trtllm_scale_dtypes(args, dtype)
+    workspace = torch.zeros(512 * 1024 * 1024, device="cuda", dtype=torch.uint8)
+    q_lens, kv_lens = request_lens(args)
+    cum = lambda t: torch.cat([torch.zeros(1, dtype=torch.int64), torch.cumsum(t, 0)]).to(device="cuda", dtype=torch.int32)
+    seq_lens = kv_lens.to(device="cuda", dtype=torch.int32)
+
+    if args.phase == "context" and dqk != dvo:
+        # MLA prefill: ragged Q / K / V, the chunked-prefill form (LSE returned for the chunk merge).
+        if args.kv_cache_dtype != "bfloat16" or args.has_sink:
+            raise NotImplementedError("the trtllm-gen ragged DeepSeek leg is BF16 without sinks")
+        tq, tkv = int(q_lens.sum()), int(kv_lens.sum())
+        q = torch.randn(tq, hq, dqk, device="cuda", dtype=dtype) * 0.1
+        k = torch.randn(tkv, hkv, dqk, device="cuda", dtype=dtype) * 0.1
+        v = torch.randn(tkv, hkv, dvo, device="cuda", dtype=dtype) * 0.1
+        out = torch.empty(tq, hq, dvo, device="cuda", dtype=dtype)
+        lse = torch.empty(tq, hq, device="cuda", dtype=torch.float32)
+        cq, ckv = cum(q_lens), cum(kv_lens)
+
+        def fn():
+            flashinfer.prefill.trtllm_ragged_attention_deepseek(
+                query=q,
+                key=k,
+                value=v,
+                workspace_buffer=workspace,
+                seq_lens=seq_lens,
+                max_q_len=int(q_lens.max()),
+                max_kv_len=int(kv_lens.max()),
+                bmm1_scale=args.sm_scale,
+                bmm2_scale=1.0,
+                o_sf_scale=1.0,
+                batch_size=b,
+                window_left=-1,
+                cum_seq_lens_q=cq,
+                cum_seq_lens_kv=ckv,
+                enable_pdl=False,
+                is_causal=args.causal,
+                return_lse=True,
+                out=out,
+                lse=lse,
+            )
+
+        return fn, "trtllm-gen ragged deepseek"
+
+    total, _, _, _, block_tables = _paged_kv_layout(kv_lens, args.page_size)
+    max_kv = int(kv_lens.max())
+    if args.kind == "mla_absorbed":
+        if args.has_sink:
+            raise NotImplementedError("MLA decode without sinks")
+        q = (torch.randn(b, args.q_tokens, hq, dqk, device="cuda") * 0.1).to(q_dtype)
+        kv = (torch.randn(total, args.page_size, dqk, device="cuda") * 0.1).to(kv_dtype).unsqueeze(1)
+        out = torch.empty(b, args.q_tokens, hq, dvo, device="cuda", dtype=dtype)
+
+        def fn():
+            flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
+                query=q,
+                kv_cache=kv,
+                workspace_buffer=workspace,
+                qk_nope_head_dim=128,
+                kv_lora_rank=dvo,
+                qk_rope_head_dim=dqk - dvo,
+                block_tables=block_tables,
+                seq_lens=seq_lens,
+                max_seq_len=max_kv,
+                out=out,
+                bmm1_scale=args.sm_scale,
+                bmm2_scale=1.0,
+                backend=mla_backend,
+            )
+
+        return fn, f"{mla_backend} mla decode"
+
+    if mla_backend != "trtllm-gen":
+        raise NotImplementedError("the CuTe DSL leg is MLA decode only")
+    if dqk != dvo:
+        raise NotImplementedError("trtllm-gen paged attention runs V / O at the Q / K width")
+    kv = (torch.randn(total, 2, hkv, args.page_size, dqk, device="cuda") * 0.1).to(kv_dtype)
+    sinks = torch.randn(hq, device="cuda", dtype=torch.float32) if args.has_sink else None
+    wl = _window_left(args.sliding_window_size)
+    if args.phase == "generation":
+        q = (torch.randn(b * args.q_tokens, hq, dqk, device="cuda") * 0.1).to(q_dtype)
+        out = torch.empty(b * args.q_tokens, hq, dqk, device="cuda", dtype=dtype)
+
+        def fn():
+            flashinfer.decode.trtllm_batch_decode_with_kv_cache(
+                q,
+                kv,
+                workspace,
+                block_tables,
+                seq_lens,
+                max_kv,
+                bmm1_scale=args.sm_scale,
+                bmm2_scale=1.0,
+                window_left=wl,
+                out=out,
+                sinks=sinks,
+                kv_layout="HND",
+                q_len_per_req=args.q_tokens,
+                backend="trtllm-gen",
+            )
+
+        return fn, "trtllm-gen decode"
+
+    tq = int(q_lens.sum())
+    q = (torch.randn(tq, hq, dqk, device="cuda") * 0.1).to(q_dtype)
+    out = torch.empty(tq, hq, dqk, device="cuda", dtype=dtype)
+    cq, ckv = cum(q_lens), cum(kv_lens)
+
+    def fn():
+        flashinfer.prefill.trtllm_batch_context_with_kv_cache(
+            q,
+            kv,
+            workspace,
+            block_tables,
+            seq_lens,
+            int(q_lens.max()),
+            max_kv,
+            args.sm_scale,
+            1.0,
+            b,
+            cq,
+            ckv,
+            window_left=wl,
+            out=out,
+            kv_layout="HND",
+            sinks=sinks,
+            causal=args.causal,
+        )
+
+    return fn, "trtllm-gen context"
 
 
 def _flashinfer_paged_prefill(flashinfer, args, dtype, fi_backend, workspace):
@@ -1007,6 +1191,13 @@ SETUPS = {
     "b12x": setup_b12x,
     "flash_mla": setup_flash_mla,
     "flash_attention_4": setup_flash_attention_4,
+    # The SM10x serving entry points (F10): trtllm-gen paged decode / context / MLA decode / ragged DeepSeek prefill, the
+    # CuTe DSL MLA decode, and the CUTLASS ragged prefill vLLM pins for FlashInfer MLA prefill.
+    "trtllm_gen": setup_trtllm_gen,
+    # The fastest cuDNN plan for the case: FROST opted in, every candidate (up to 8) timed.
+    "cudnn_best": setup_cudnn_best,
+    "cute_dsl_mla": lambda args, dtype: setup_trtllm_gen(args, dtype, mla_backend="cute-dsl"),
+    "flashinfer_cutlass": lambda args, dtype: setup_flashinfer(args, dtype, "cutlass"),
 }
 
 
@@ -1069,14 +1260,14 @@ def main():
         args.sm_scale = 1.0 / math.sqrt(args.head_dim_qk)
     dtype = torch.bfloat16 if args.data_type == "bfloat16" else torch.float16
 
-    cudnn_leg = args.backend in ("cudnn", "cudnn_oss", "cudnn_auto")
+    cudnn_leg = args.backend in ("cudnn", "cudnn_oss", "cudnn_auto", "cudnn_best")
     if args.graph_replay < 0:
         p.error("--graph_replay must be nonnegative")
     if args.graph_replay and not cudnn_leg:
         p.error("--graph_replay is supported for cuDNN backends only")
     if args.graph_replay and args.num_iterations < 1:
         p.error("--graph_replay requires at least one timed iteration")
-    fi_leg = args.backend.startswith("flashinfer")
+    fi_leg = args.backend.startswith("flashinfer") or args.backend in ("trtllm_gen", "cute_dsl_mla")
     if min(args.kv_min_fill, args.q_min_fill) < 1.0 and not ((cudnn_leg and args.kv_layout == "paged") or fi_leg):
         raise NotImplementedError("per-request lengths are wired for the paged cudnn legs and flashinfer only")
     if args.q_min_fill < 1.0 and args.phase != "context":
