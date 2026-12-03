@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: MIT
 
-"""Independent configuration for the D64 quadrant-cooperative main implementation."""
+"""Independent configuration for the quadrant-cooperative main implementation (D64 and D128 geometries)."""
 
 from dataclasses import dataclass
 from typing import Tuple
@@ -23,9 +23,30 @@ from cudnn.sdpa.fwd.config_common import (
 
 _SM100_MAX_DYN_SMEM = 227 * 1024
 
+QUAD_ROWS = 32  # live Q rows of one TMEM lane quadrant: the rows replicated into all four
+QUAD_O_COLS = 64  # fp32 O columns staged per merge pass
+QUAD_STRIDE = 68  # fp32 words per row of the dedicated staging buffers: the O columns, (max, sum), two pad words (16 B aligned)
+QUAD_GEOMETRIES = (64, 128)  # TILE_K == TILE_O
+
+
+def quad_slab_staging(cfg) -> bool:
+    """Whether the merge stages O in the Q slab, one 64-column pass at a time.
+
+    Two dedicated parity buffers (``2 x 4 x QUAD_ROWS x QUAD_STRIDE`` fp32) fit beside the D64 pipeline. At D128 they would
+    need 132 KiB next to 224 KiB of Q/K/V, so each pass reuses the 32 KiB Q slab, which is exactly one pass of four quadrants.
+    """
+    return cfg.TILE_O > QUAD_O_COLS
+
+
+def quad_merge_smem_bytes(cfg) -> int:
+    """SMEM the merge adds beside the pipeline buffers."""
+    if quad_slab_staging(cfg):
+        return 4 * QUAD_ROWS * 2 * 4  # (max, sum) per quadrant row; O goes through the Q slab
+    return 2 * 4 * QUAD_ROWS * QUAD_STRIDE * 4
+
 
 @dataclass(frozen=True)
-class CfgD64Decode:
+class CfgQuadrant:
     PADDED_TAIL_FORM: int = 0
     DEAD_SUBTILE_QUIET: int = 0
     BIAS_MODE: int = 0
@@ -147,34 +168,35 @@ def _d128_smem_bytes(cfg) -> int:
     return qo + k + v + p + raw_kv
 
 
-def _validate_cfg_d64_decode(cfg: CfgD64Decode) -> None:
-    """Consistency checks on the d64 decode-tile geometry.
-
-    The d128 decode checks with the narrow extents: same reshape, same role
-    layout, only TILE_K / TILE_O and the V swizzle differ (a 64-wide V row is
-    128 B at cga1, so every operand still lands on the 128 B atom).
-    """
+def _validate_cfg_quadrant(cfg: CfgQuadrant) -> None:
+    """Consistency checks on the quadrant decode-tile geometry: the single-Q role layout at D64 or D128 plus the merge staging."""
+    smem = _d128_smem_bytes(cfg) + quad_merge_smem_bytes(cfg)
     checks = (
         (
             cfg.Q_TILES_LIVE == cfg.TILES_Q == 1 and cfg.DUAL_KV_STREAM == 0,
-            "d64 decode: one live Q tile, no second KV stream (Q_TILES_LIVE / DUAL_KV_STREAM must not inherit CfgD128's defaults)",
+            "quadrant: one live Q tile, no second KV stream (Q_TILES_LIVE / DUAL_KV_STREAM must not inherit CfgD128's defaults)",
         ),
-        (cfg.DTYPE_QKV in (DTYPE_BF16, DTYPE_FP16), "d64 decode: f16/bf16 only"),
-        (cfg.DTYPE_O == cfg.DTYPE_QKV, "d64 decode: DTYPE_O must equal DTYPE_QKV"),
-        (cfg.MMA_REGS == cfg.TMALDG_REGS == cfg.TMASTG_REGS == cfg.SCHEDULER_REGS, "d64 decode: MMA/TMALDG/TMASTG/SCHEDULER regs must match"),
-        (cfg.MMA_REGS + cfg.CORRECTION_REGS + cfg.SOFTMAX_WARPGROUPS * cfg.SOFTMAX_REGS <= 512, "d64 decode: register budget over 512"),
-        (cfg.MMA_REGS % 8 == 0 and cfg.CORRECTION_REGS % 8 == 0 and cfg.SOFTMAX_REGS % 8 == 0, "d64 decode: per-role regs must be multiples of 8"),
-        (cfg.CGA_M == 1 and cfg.CTA_MMA == 1, "d64 decode: one independent CTA per tile (cga1)"),
-        (cfg.QO_ALIAS == 1, "d64 decode: Q and O share one SMEM slab"),
-        (cfg.TILES_Q == 1, "d64 decode: TILES_Q must be 1 (one 128-row Q tile per CTA)"),
-        (cfg.TILE_M == 128 and cfg.TILE_N == 128 and cfg.TILE_K == 64 and cfg.TILE_O == 64, "d64 decode: 128x128 tiles, d_qk = d_v = 64"),
-        (cfg.STAGES_KV == 3, "d64 decode: STAGES_KV must be 3"),
+        (cfg.DTYPE_QKV in (DTYPE_BF16, DTYPE_FP16), "quadrant: f16/bf16 only"),
+        (cfg.DTYPE_O == cfg.DTYPE_QKV, "quadrant: DTYPE_O must equal DTYPE_QKV"),
+        (cfg.MMA_REGS == cfg.TMALDG_REGS == cfg.TMASTG_REGS == cfg.SCHEDULER_REGS, "quadrant: MMA/TMALDG/TMASTG/SCHEDULER regs must match"),
+        (cfg.MMA_REGS + cfg.CORRECTION_REGS + cfg.SOFTMAX_WARPGROUPS * cfg.SOFTMAX_REGS <= 512, "quadrant: register budget over 512"),
+        (cfg.MMA_REGS % 8 == 0 and cfg.CORRECTION_REGS % 8 == 0 and cfg.SOFTMAX_REGS % 8 == 0, "quadrant: per-role regs must be multiples of 8"),
+        (cfg.CGA_M == 1 and cfg.CTA_MMA == 1, "quadrant: one independent CTA per tile (cga1)"),
+        (cfg.QO_ALIAS == 1, "quadrant: Q and O share one SMEM slab"),
+        (cfg.TILES_Q == 1, "quadrant: TILES_Q must be 1 (one 128-row Q tile per CTA)"),
         (
-            _d128_smem_bytes(cfg) <= _SM100_MAX_DYN_SMEM,
-            f"d64 decode: SMEM {_d128_smem_bytes(cfg) // 1024} KiB over the SM100 {_SM100_MAX_DYN_SMEM // 1024} KiB per-CTA cap",
+            cfg.TILE_M == 128 and cfg.TILE_N == 128 and cfg.TILE_K == cfg.TILE_O and cfg.TILE_O in QUAD_GEOMETRIES,
+            "quadrant: 128x128 tiles, d_qk = d_v = 64 or 128",
         ),
-        (cfg.SOFTMAX_WARPGROUPS == 1 and cfg.CORRECTION_WARPS == 4, "d64 decode: one softmax warpgroup, four correction warps"),
-        (cfg.TOTAL_WARPS == 12 and cfg.THREADS_PER_CTA == 384, "d64 decode: 12 warps / 384 threads"),
+        (cfg.STAGES_KV == 3, "quadrant: STAGES_KV must be 3"),
+        (smem <= _SM100_MAX_DYN_SMEM, f"quadrant: SMEM {smem / 1024:.1f} KiB over the SM100 {_SM100_MAX_DYN_SMEM // 1024} KiB per-CTA cap"),
+        (
+            not quad_slab_staging(cfg) or cfg.TILE_M * cfg.TILE_K * cfg.BPE >= 4 * QUAD_ROWS * QUAD_O_COLS * 4,
+            "quadrant: one merge pass must fit the Q slab",
+        ),
+        (cfg.DTYPE_KV == -1, "quadrant: uniform half Q/K/V only"),
+        (cfg.SOFTMAX_WARPGROUPS == 1 and cfg.CORRECTION_WARPS == 4, "quadrant: one softmax warpgroup, four correction warps"),
+        (cfg.TOTAL_WARPS == 12 and cfg.THREADS_PER_CTA == 384, "quadrant: 12 warps / 384 threads"),
         (
             cfg.SOFTMAX_WG0_BASE == 0
             and cfg.CORR_WARP_BASE == 4
@@ -182,15 +204,15 @@ def _validate_cfg_d64_decode(cfg: CfgD64Decode) -> None:
             and cfg.TMALDG_WARP_ID == 9
             and cfg.TMASTG_WARP_ID == 10
             and cfg.SCHED_WARP_ID == 11,
-            "d64 decode: role layout and warp count disagree",
+            "quadrant: role layout and warp count disagree",
         ),
-        (cfg.READ_TILE_ARRIVERS == 11, f"d64 decode: expected READ_TILE_ARRIVERS=11, got {cfg.READ_TILE_ARRIVERS}"),
-        (cfg.TILE_K_HW_BMM1 == 16 and cfg.TILE_K_HW_BMM2 == 16, "d64 decode: f16 K=16 MMA phases"),
-        (not cfg.THD_VARLEN or cfg.PAGED_KV or cfg.SPLIT_KV > 1, "d64 decode: unsplit THD requires paged KV"),
-        (cfg.N_BMM2_CHUNKS * cfg.BMM2_CHUNK_SIZE == cfg.TILE_N, "d64 decode: BMM2 chunking is TILE_N-derived"),
+        (cfg.READ_TILE_ARRIVERS == 11, f"quadrant: expected READ_TILE_ARRIVERS=11, got {cfg.READ_TILE_ARRIVERS}"),
+        (cfg.TILE_K_HW_BMM1 == 16 and cfg.TILE_K_HW_BMM2 == 16, "quadrant: f16 K=16 MMA phases"),
+        (not cfg.THD_VARLEN or cfg.PAGED_KV or cfg.SPLIT_KV > 1, "quadrant: unsplit THD requires paged KV"),
+        (cfg.N_BMM2_CHUNKS * cfg.BMM2_CHUNK_SIZE == cfg.TILE_N, "quadrant: BMM2 chunking is TILE_N-derived"),
         (
             cfg.Q_SWZ_BYTES == 128 and cfg.K_SWZ_BYTES == 128 and cfg.V_SWZ_BYTES == 128 and cfg.O_SWZ_BYTES == 128,
-            "d64 decode: 128 B swizzle on every operand",
+            "quadrant: 128 B swizzle on every operand",
         ),
     )
     for ok, msg in checks:
@@ -198,37 +220,44 @@ def _validate_cfg_d64_decode(cfg: CfgD64Decode) -> None:
             raise ValueError(msg)
 
 
-def make_cfg_d64_decode(params: TemplateParams) -> Tuple[CfgD64Decode, TmaIters]:
-    """Config for ``sm100/d64_f16_quadrant/kernel.py`` at ``d_flavor=64`` -- the d64
-    flavor at ``cta_mma=1``.  Backstop, like every ``make_cfg_*``."""
-    if not params.decode_quad or params.d_flavor != 64:
-        raise ValueError("quadrant configuration requires the D64 quadrant implementation")
-    _validate_params("d64", params)
-    if not params.decode_tile:
+def make_cfg_quadrant(params: TemplateParams) -> Tuple[CfgQuadrant, TmaIters]:
+    """Config for ``sm100/d64_f16_quadrant/kernel.py`` at ``d_flavor`` 64 or 128 and ``cta_mma=1``.  Backstop, like every ``make_cfg_*``.
+
+    D64 is the d64 decode tile (``decode_tile``); D128 is the d128 cga1 tile, which needs no such flag.
+    """
+    if not params.decode_quad or params.d_flavor not in QUAD_GEOMETRIES:
+        raise ValueError("quadrant configuration requires the D64 or D128 quadrant implementation")
+    d = params.d_flavor
+    _validate_params(f"d{d}", params)
+    if d == 64 and not params.decode_tile:
         raise ValueError("d64 decode: this tile is selected by decode_tile=True (the d64 prefill leg also runs cga1)")
     if params.cta_mma != 1:
-        raise ValueError(f"d64 decode: the decode tile is cga1 only (cta_mma=1); got cta_mma={params.cta_mma}")
+        raise ValueError(f"quadrant: the decode tile is cga1 only (cta_mma=1); got cta_mma={params.cta_mma}")
     if params.dtype_qkv not in (DTYPE_BF16, DTYPE_FP16):
-        raise ValueError(f"d64 decode: f16/bf16 inputs only (DTYPE_QKV 2/3); got {params.dtype_qkv}")
+        raise ValueError(f"quadrant: f16/bf16 inputs only (DTYPE_QKV 2/3); got {params.dtype_qkv}")
+    if params.dtype_kv != -1:
+        raise ValueError("quadrant: independent FP8 KV storage is not served")
     if params.thd_varlen and not params.paged_kv and params.split_kv == 1:
         # Nonpaged split loads use compact or per-sequence input descriptors;
         # the shared combine owns final O/Stats origins. Unsplit stays on prefill.
-        raise ValueError("d64 decode: unsplit THD requires paged KV")
+        raise ValueError("quadrant: unsplit THD requires paged KV")
     if params.pv_bf16 or not params.emit_amax_o:
-        raise ValueError("d64 decode: pv_bf16 / emit_amax_o are MXFP8-only experiment axes")
+        raise ValueError("quadrant: pv_bf16 / emit_amax_o are MXFP8-only experiment axes")
     b = bpe(params.dtype_qkv)
     dtype_o = params.dtype_qkv if params.dtype_o < 0 else params.dtype_o
-    cfg = CfgD64Decode(
+    cfg = CfgQuadrant(
+        TILE_K=d,
+        TILE_O=d,
         THD_VARLEN=int(params.thd_varlen),
         DTYPE_QKV=params.dtype_qkv,
         DTYPE_O=dtype_o,
         BPE=b,
         BPE_V=b,
         BPE_O=bpe(dtype_o),
-        Q_SWZ_BYTES=q_swz_bytes(64, b),
-        K_SWZ_BYTES=q_swz_bytes(64, b),
-        V_SWZ_BYTES=v_swz_bytes(64, 1, b),
-        O_SWZ_BYTES=o_swz_bytes(64, bpe(dtype_o)),
+        Q_SWZ_BYTES=q_swz_bytes(d, b),
+        K_SWZ_BYTES=q_swz_bytes(d, b),
+        V_SWZ_BYTES=v_swz_bytes(d, 1, b),
+        O_SWZ_BYTES=o_swz_bytes(d, bpe(dtype_o)),
         RESCALE_THRESHOLD=rescale_threshold(params.dtype_qkv),
         TILE_K_HW_BMM1=tile_k_hw(params.dtype_qkv),
         TILE_K_HW_BMM2=tile_k_hw(params.dtype_qkv),
@@ -247,9 +276,9 @@ def make_cfg_d64_decode(params: TemplateParams) -> Tuple[CfgD64Decode, TmaIters]
         # The shared single-Q body addresses packed rows through PACK_G,
         # including a proper divisor of G on the native-width SM107 split leg.
         # SM100 graph admission retains its existing whole-group domain.
-        PACK_G=_pack_g(params, CfgD64Decode.TILE_M, partial=True),
+        PACK_G=_pack_g(params, CfgQuadrant.TILE_M, partial=True),
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
     )
-    _validate_cfg_d64_decode(cfg)
+    _validate_cfg_quadrant(cfg)
     return cfg, _tma_iters(cfg)

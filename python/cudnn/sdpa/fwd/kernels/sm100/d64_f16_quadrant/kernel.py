@@ -1,12 +1,13 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: MIT
 
-"""SM100 D64 half quadrant-cooperative attention.
+"""SM100 half quadrant-cooperative attention, D64 and D128 geometries.
 
 Q rows are replicated across quadrants; each owns a key-column subset and
 the epilogue merges its partial max, sum and output. The local configuration
 requires decode_quad, so this implementation cannot become ordinary single-Q.
 Device functions are retained from the historical shared decode body.
+The scheme and its D64 form come from PR #1627 (yanzhuo607).
 """
 
 from cudnn.frost.compiled_cache import compile_cached as _compile_cached, template_key as _template_key
@@ -25,7 +26,14 @@ import cuda.bindings.driver as _cuda_driver  # noqa: F401  (cute.compile pulls c
 
 from dataclasses import dataclass, replace
 
-from cudnn.sdpa.fwd.kernels.sm100.d64_f16_quadrant.config import TemplateParams, make_cfg_d64_decode
+from cudnn.sdpa.fwd.kernels.sm100.d64_f16_quadrant.config import (
+    QUAD_O_COLS,
+    QUAD_ROWS,
+    QUAD_STRIDE,
+    TemplateParams,
+    make_cfg_quadrant,
+    quad_slab_staging,
+)
 
 # The template loader (api_dsl._load_kernel_module) injects FROST_TEMPLATE_PARAMS
 # as a module global before this body executes; a plain import falls back to
@@ -33,12 +41,8 @@ from cudnn.sdpa.fwd.kernels.sm100.d64_f16_quadrant.config import TemplateParams,
 TEMPLATE_NAME = "decode_d64_f16_quadrant"
 
 PARAMS: TemplateParams = globals().get("FROST_TEMPLATE_PARAMS", TemplateParams(d_flavor=64, cta_mma=1, decode_tile=True, decode_quad=True, early_q=True))
-# One decode tile, two head-dim geometries: d128 and d64 (gpt-oss class). The
-# reshape is head-dim independent, so the flavor only picks the Cfg.
-_MAKE_CFG = {64: make_cfg_d64_decode}
-if PARAMS.d_flavor not in _MAKE_CFG:
-    raise ValueError(f"decode_d64_f16_quadrant: d_flavor must be 64; got {PARAMS.d_flavor}")
-CFG, _TMA = _MAKE_CFG[PARAMS.d_flavor](PARAMS)
+# Two head-dim geometries, D64 and D128; the reshape is head-dim independent, so the flavor only picks TILE_K / TILE_O.
+CFG, _TMA = make_cfg_quadrant(PARAMS)
 Cfg = type(CFG)
 TMA_QK_ITERS = _TMA.QK_ITERS
 TMA_VO_ITERS = _TMA.VO_ITERS
@@ -207,22 +211,30 @@ _FP32_PARTIALS = SPLIT_KV > 1
 # ``PARAMS.early_q`` (the adapter's claim of the measured cc) gates it: a part nobody measured keeps the staged store.
 EARLY_Q = bool(PARAMS.early_q) and (not CFG.THD_VARLEN or _FP32_PARTIALS) and (not RAGGED_Q)
 DIRECT_O = EARLY_Q and not _FP32_PARTIALS
-# Quadrant-cooperative softmax (``PARAMS.decode_quad``, the d64 flavor).  A decode step has at most QUAD_ROWS = 32 live Q rows (S_q x PACK_G), a quarter
+# Quadrant-cooperative softmax (``PARAMS.decode_quad``).  A decode step has at most QUAD_ROWS = 32 live Q rows (S_q x PACK_G), a quarter
 # of the tile's 128 TMEM lanes, yet each of the four softmax warps -- one per lane quadrant -- exponentiates all 128 key columns of its 32 lanes, so the
 # one warp that owns the live rows is the whole critical path of a step.  Here the TMA-LDG warp loads the live rows into ALL FOUR quadrants (four boxes
 # of QUAD_ROWS rows), so every quadrant holds the same S tile; warp w owns the key columns {16w .. 16w+15, 64+16w .. 64+16w+15} of each tile and runs
 # its own online softmax over them (its own running max / sum, alpha through the unchanged STATS handshake).  P is written as zeros outside the
 # warp's columns, so the unchanged PV MMA leaves each quadrant's O accumulator holding the partial over its own keys, and the correction warps merge
 # the four (max, sum, O) partials through SMEM at the end of a unit.  O leaves through that merge, so it needs EARLY_Q.
+# The merge runs in QUAD_PASSES passes of QUAD_O_COLS columns.  D64 stages its one pass in two dedicated parity buffers; D128 (QUAD_SLAB) stages each
+# pass in the Q slab (see quad_slab_staging), so the next unit's Q load waits for the merge: the correction lanes arrive mb_q_o_alias after their last
+# slab access of a unit with keys and the TMA-LDG warp waits it before that slab's next Q load (an empty unit touches neither the slab nor the gate).
 QUAD = bool(PARAMS.decode_quad)
-QUAD_ROWS = 32
 QUAD_PIECE = 16  # key columns of one piece; a warp owns two of them, one in each 64-column P chunk
-QUAD_O_COLS = 64  # fp32 O columns of a staged row (the d64 tile)
-QUAD_STRIDE = 68  # fp32 words of a staged row: the O columns, (max, sum), two pad words; 272 B keeps every v4 access 16 B aligned
+QUAD_PASSES = CFG.TILE_O // QUAD_O_COLS
+QUAD_SLAB = QUAD and quad_slab_staging(CFG)
 if QUAD and not (
-    CFG.TILE_K == 64 and CFG.TILE_O == QUAD_O_COLS and CFG.N_BMM2_CHUNKS == 2 and CFG.TILES_Q == 1 and EARLY_Q and QUAD_ROWS % HEADS_PER_TILE == 0
+    CFG.TILE_K == CFG.TILE_O
+    and CFG.TILE_O % QUAD_O_COLS == 0
+    and CFG.N_BMM2_CHUNKS == 2
+    and CFG.TILES_Q == 1
+    and EARLY_Q
+    and QUAD_ROWS % HEADS_PER_TILE == 0
+    and not MIXED_FP8_KV
 ):
-    raise ValueError("decode_quad: the d64 tile with two P chunks, early Q and a packed group that divides 32 rows")
+    raise ValueError("decode_quad: a D64/D128 tile with two P chunks, early Q, uniform half K/V and a packed group that divides 32 rows")
 # exp2 split MUFU / FMA (``_E2E_*``), the d128 prefill kernel's pattern (sm100/d128_f16_multi_q/kernel.py): of every _E2E_FREQ P columns the LAST _E2E_RES are
 # evaluated on the FMA pipe (``exp2_emul_pair``), the rest on MUFU.EX2.  On cc 10.0 the d64 tile's one softmax warpgroup is MUFU-bound at a long KV (16
 # EX2 per clk per SM, and the 128 rows of a tile exponentiate whether live or not), so the FMA pipe takes a quarter of every row's columns.  Gate:
@@ -371,9 +383,14 @@ def _kernel(
     sAlpha = None
     if cutlass.const_expr(CFG.PACK_GQA):
         sAlpha = cutlass.Array(cutlass.Float32, CFG.SOFTMAX_LANES, alignment=128, space=cutlass.AddressSpace.smem)
-    # Quadrant softmax: the correction warps' (max, sum, O) merge staging -- two buffers (one per unit parity) of four warps x 32 rows.
+    # Quadrant softmax: the correction warps' (max, sum, O) merge staging -- two buffers (one per unit parity) of four warps x 32 rows, or under
+    # QUAD_SLAB the Q slab for O and a (max, sum) buffer.
     sMerge = None
-    if cutlass.const_expr(QUAD):
+    sQuadStats = None
+    if cutlass.const_expr(QUAD_SLAB):
+        sMerge = sQ_raw
+        sQuadStats = cutlass.Array(cutlass.Float32, 4 * QUAD_ROWS * 2, alignment=16, space=cutlass.AddressSpace.smem)
+    elif cutlass.const_expr(QUAD):
         sMerge = cutlass.Array(cutlass.Float32, 2 * 4 * QUAD_ROWS * QUAD_STRIDE, alignment=128, space=cutlass.AddressSpace.smem)
 
     sQ = SmemTile(
@@ -470,7 +487,10 @@ def _kernel(
                 bars.mb_o_empty[0].init(override_count=CFG.CORR_LANES)
             else:
                 bars.mb_o_empty[0].init()
-            bars.mb_q_o_alias[0].init()
+            if cutlass.const_expr(QUAD_SLAB):
+                bars.mb_q_o_alias[0].init(override_count=CFG.CORR_LANES)
+            else:
+                bars.mb_q_o_alias[0].init()
             bars.mb_qo_slab_free[0].init()
             for ss in cutlass.range_constexpr(LAYOUT.S_STAGES):
                 bars.mb_bmm1_done[ss].init()
@@ -547,6 +567,7 @@ def _kernel(
             o_partial_f32=o_partial_f32,
             o_direct=o_direct,
             sMerge=sMerge,
+            sQuadStats=sQuadStats,
             thd_origins=thd_origins,
         )
 
@@ -760,8 +781,8 @@ def _tmaldg_warp_group(
 
     # Q-reload gate: the next tile's Q load waits for the prior tile's O
     # (sharing the slab) to drain — TMA-STG fires mb_q_o_alias, strictly after
-    # MMA consumed Q.  Bootstraps consumer-side via q_empty_phase=1.
-    mb_q_reload = bars.mb_q_empty if cutlass.const_expr(EARLY_Q) else bars.mb_q_o_alias
+    # MMA consumed Q.  Bootstraps consumer-side via q_empty_phase=1.  QUAD_SLAB: the correction lanes fire it after the merge's last slab access.
+    mb_q_reload = bars.mb_q_empty if cutlass.const_expr(EARLY_Q and not QUAD_SLAB) else bars.mb_q_o_alias
 
     if cutlass.const_expr(thd_origins is not None):
         tma_q = lambda d, h, row, b: origin_tma_slice(o_desc_words, 1, n_batch, b, d, h, row)
@@ -854,7 +875,7 @@ def _tmaldg_warp_group(
                 bars.mb_qo_slab_free[0].arrive()
                 q_empty_phase = q_empty_phase ^ 1
         else:
-            # Early Q: the MMA's mb_q_empty is the gate (an empty tile loads no Q and neither side touches it).
+            # Early Q: the MMA's mb_q_empty is the gate, the merge's mb_q_o_alias under QUAD_SLAB (an empty tile loads no Q and neither side touches it).
             mb_q_reload[0].wait(q_empty_phase)
             if cutlass.const_expr(not EARLY_Q):
                 bars.mb_qo_slab_free[0].arrive()
@@ -1352,7 +1373,7 @@ def _mma_warp_group(
             # Every BMM1 of this tile is issued: under early Q its commit releases the Q slab to the TMA-LDG warp (the next tile's Q load
             # then overlaps this tile's remaining BMM2 / softmax / epilogue).  Otherwise the Q-reload gate is mb_q_o_alias (fired by TMA-STG
             # after O drains) and MMA does NOT fire mb_q_empty.
-            if cutlass.const_expr(EARLY_Q):
+            if cutlass.const_expr(EARLY_Q and not QUAD_SLAB):
                 elect_q = nvvm.elect_sync()
                 bars.mb_q_empty[0].arrive(mcast_mask=mcast_mask, cta_group=1, pred=elect_q)
 
@@ -2083,29 +2104,57 @@ def _store_fp32_partial_pairs(
 
 
 @cute.jit
-def _quad_stage_and_merge_stats(sMerge, quad_buf, tid_in_wg, tmem_base, m_w, l_w, bars, bounds, lane_live):
-    """Quadrant softmax (QUAD), the correction warps' first half of a unit's epilogue.  Every lane stages its (max, sum) and its O row -- this quadrant's
-    partial over its own keys -- in SMEM, hands the TMEM accumulators back to the softmax (``mb_o_empty``: the next unit's first PV overwrites them), and once
-    all four quadrants' rows are staged merges the four (max, sum) of its row.  Returns the merged (max, sum) in the base epilogue's terms -- the log2-unit
-    max, 0-substituted when no quadrant saw a live key -- and the four O weights 2 ** (m_w - M), zero for a quadrant without one."""
+def _quad_o_ptr(sMerge, quad_buf, w, lane, col):
+    """Staged fp32 O word of quadrant ``w``, row ``lane``, pass column ``col`` (a multiple of 4)."""
+    if cutlass.const_expr(QUAD_SLAB):
+        # One pass of four quadrants fills the Q slab: QUAD_O_COLS words per row, the row's 16 B chunks XOR-swizzled by its low three
+        # bits so a v4 access of eight consecutive rows hits eight distinct bank groups.  The slab holds STORAGE_DTYPE elements.
+        chunk = (col // cutlass.Int32(4)) ^ (lane & cutlass.Int32(7))
+        word = (cutlass.Int32(w) * cutlass.Int32(QUAD_ROWS) + lane) * cutlass.Int32(QUAD_O_COLS) + chunk * cutlass.Int32(4)
+        return sMerge.subview(word * cutlass.Int32(4 // CFG.BPE)).data_ptr()
+    return sMerge.subview(((quad_buf * cutlass.Int32(4) + cutlass.Int32(w)) * cutlass.Int32(QUAD_ROWS) + lane) * cutlass.Int32(QUAD_STRIDE) + col).data_ptr()
+
+
+@cute.jit
+def _quad_stat_ptr(sMerge, sQuadStats, quad_buf, w, lane):
+    """Staged (max, sum) of quadrant ``w``, row ``lane``."""
+    if cutlass.const_expr(QUAD_SLAB):
+        return sQuadStats.subview((cutlass.Int32(w) * cutlass.Int32(QUAD_ROWS) + lane) * cutlass.Int32(2)).data_ptr()
+    return _quad_o_ptr(sMerge, quad_buf, w, lane, cutlass.Int32(QUAD_O_COLS))
+
+
+@cute.jit
+def _quad_stage_o(sMerge, quad_buf, tid_in_wg, tmem_base, quad_pass: cutlass.Constexpr[int], bounds, lane_live):
+    """Stage this lane's O columns ``[quad_pass * QUAD_O_COLS, +QUAD_O_COLS)`` -- its quadrant's partial over its own keys.  An empty unit never
+    wrote the accumulator and stages nothing (its sum is 0 in every quadrant, so the merge never weighs the staged O)."""
     lane = tid_in_wg % cutlass.Int32(QUAD_ROWS)
     warp_c = tid_in_wg // cutlass.Int32(QUAD_ROWS)
-    row_base = ((quad_buf * cutlass.Int32(4) + warp_c) * cutlass.Int32(QUAD_ROWS) + lane) * cutlass.Int32(QUAD_STRIDE)
-    if lane_live:
-        st_shared_v2(sMerge.subview(row_base + cutlass.Int32(QUAD_O_COLS)).data_ptr(), (m_w, l_w), cutlass.Float32)
-    # An empty unit never wrote the accumulator (its sum is 0 in every quadrant, so the merge never reads the staged O).
     if cutlass.const_expr(not MAY_BE_EMPTY) or (bounds.right > bounds.left):
-        quad_loaded = load_o_chunks_grouped(tmem_base, LAYOUT.O0_OFF, QUAD_O_COLS, 16, 4)
+        quad_loaded = load_o_chunks_grouped(tmem_base, LAYOUT.O0_OFF + quad_pass * QUAD_O_COLS, QUAD_O_COLS, 16, 4)
         for blk in cutlass.range_constexpr(QUAD_O_COLS // 16):
             vals = quad_loaded[blk]
             if lane_live:
                 for j in cutlass.range_constexpr(4):
                     st_shared_v4(
-                        sMerge.subview(row_base + cutlass.Int32(blk * 16 + 4 * j)).data_ptr(),
+                        _quad_o_ptr(sMerge, quad_buf, warp_c, lane, cutlass.Int32(blk * 16 + 4 * j)),
                         (vals[4 * j], vals[4 * j + 1], vals[4 * j + 2], vals[4 * j + 3]),
                         cutlass.Float32,
                     )
-    bars.mb_o_empty[0].arrive()
+
+
+@cute.jit
+def _quad_stage_and_merge_stats(sMerge, sQuadStats, quad_buf, tid_in_wg, tmem_base, m_w, l_w, bars, bounds, lane_live):
+    """Quadrant softmax (QUAD), the correction warps' first half of a unit's epilogue.  Every lane stages its (max, sum) and the first pass of its O
+    row in SMEM; with one pass it then hands the TMEM accumulators back to the softmax (``mb_o_empty``: the next unit's first PV overwrites them).
+    Once all four quadrants' rows are staged it merges the four (max, sum) of its row.  Returns the merged (max, sum) in the base epilogue's terms --
+    the log2-unit max, 0-substituted when no quadrant saw a live key -- and the four O weights 2 ** (m_w - M), zero for a quadrant without one."""
+    lane = tid_in_wg % cutlass.Int32(QUAD_ROWS)
+    warp_c = tid_in_wg // cutlass.Int32(QUAD_ROWS)
+    if lane_live:
+        st_shared_v2(_quad_stat_ptr(sMerge, sQuadStats, quad_buf, warp_c, lane), (m_w, l_w), cutlass.Float32)
+    _quad_stage_o(sMerge, quad_buf, tid_in_wg, tmem_base, 0, bounds, lane_live)
+    if cutlass.const_expr(QUAD_PASSES == 1):
+        bars.mb_o_empty[0].arrive()
     nvvm.barrier_cta_sync(barrier_id=3, thread_count=32 * CFG.CORRECTION_WARPS)
 
     neg_inf = cutlass.Float32(float("-inf"))
@@ -2114,12 +2163,7 @@ def _quad_stage_and_merge_stats(sMerge, quad_buf, tid_in_wg, tmem_base, m_w, l_w
     ls = []
     alive = []
     for w in cutlass.range_constexpr(4):
-        sv = ld_shared_v2(
-            sMerge.subview(
-                ((quad_buf * cutlass.Int32(4) + cutlass.Int32(w)) * cutlass.Int32(QUAD_ROWS) + lane) * cutlass.Int32(QUAD_STRIDE) + cutlass.Int32(QUAD_O_COLS)
-            ).data_ptr(),
-            cutlass.Float32,
-        )
+        sv = ld_shared_v2(_quad_stat_ptr(sMerge, sQuadStats, quad_buf, w, lane), cutlass.Float32)
         ms.append(cutlass.Float32(sv[0]))
         ls.append(cutlass.Float32(sv[1]))
         alive.append(ls[w] > zero)
@@ -2138,29 +2182,32 @@ def _quad_stage_and_merge_stats(sMerge, quad_buf, tid_in_wg, tmem_base, m_w, l_w
 
 
 @cute.jit
-def _quad_store_merged(sMerge, quad_buf, tid_in_wg, w0, w1, w2, w3, inv_sum, row_zero, row_valid, o_batch, q_row, row_head, o_out):
-    """Quadrant softmax (QUAD), the second half: the merged O of one row is the weighted sum of the four staged quadrant partials; this thread owns 16
-    columns of it (warp = column quarter, lane = row) and stores them -- fp32 under a KV split (the combine's partials), the half output otherwise.
-    ``row_zero`` selects zeros for a dead / trimmed row without reading the partials (a quadrant that saw no key staged nothing: NaN * 0 would be NaN)."""
+def _quad_store_merged(
+    sMerge, quad_buf, tid_in_wg, w0, w1, w2, w3, inv_sum, row_zero, row_valid, o_batch, q_row, row_head, o_out, quad_pass: cutlass.Constexpr[int]
+):
+    """Quadrant softmax (QUAD), the second half: the merged O of one row is the weighted sum of the four staged quadrant partials; of the pass's
+    QUAD_O_COLS columns this thread owns 16 (warp = column quarter, lane = row) and stores them -- fp32 under a KV split (the combine's partials), the
+    half output otherwise.  ``row_zero`` selects zeros for a dead / trimmed row without reading the partials (a quadrant that saw no key staged nothing:
+    NaN * 0 would be NaN)."""
     lane = tid_in_wg % cutlass.Int32(QUAD_ROWS)
     part = tid_in_wg // cutlass.Int32(QUAD_ROWS)
     wgts = (w0, w1, w2, w3)
     zero = cutlass.Float32(0.0)
     acc = [zero for _ in range(16)]
     for w in cutlass.range_constexpr(4):
-        base = ((quad_buf * cutlass.Int32(4) + cutlass.Int32(w)) * cutlass.Int32(QUAD_ROWS) + lane) * cutlass.Int32(QUAD_STRIDE) + part * cutlass.Int32(16)
         live = wgts[w] > zero
         for j in cutlass.range_constexpr(4):
-            v = ld_shared_v4(sMerge.subview(base + cutlass.Int32(4 * j)).data_ptr(), cutlass.Float32)
+            v = ld_shared_v4(_quad_o_ptr(sMerge, quad_buf, w, lane, part * cutlass.Int32(16) + cutlass.Int32(4 * j)), cutlass.Float32)
             for q in cutlass.range_constexpr(4):
                 acc[4 * j + q] = acc[4 * j + q] + cutlass.Float32(arith.select(live.ir_value(), (wgts[w] * cutlass.Float32(v[q])).ir_value(), zero.ir_value()))
     outs = [cutlass.Float32(arith.select(row_zero.ir_value(), zero.ir_value(), (acc[i] * inv_sum).ir_value())) for i in range(16)]
     if row_valid:
         oo = cutlass.make_array_view(o_out)
         d_v = cutlass.const_expr(o_out.shape[3])
+        pass_end = (quad_pass + 1) * QUAD_O_COLS
         row_ptr = oo.data_ptr((o_batch, q_row, row_head, 0))
         elem_bytes = 4 if cutlass.const_expr(_FP32_PARTIALS) else 2
-        col0 = part * cutlass.Int32(16)
+        col0 = cutlass.Int32(quad_pass * QUAD_O_COLS) + part * cutlass.Int32(16)
         vec_ok = cutlass.Boolean(False)
         if cutlass.const_expr(d_v % 8 == 0 and o_out.stride[3] == 1):
             vec_ok = (row_ptr.toint(cutlass.Int64) & cutlass.Int64(15)) == cutlass.Int64(0)
@@ -2168,7 +2215,7 @@ def _quad_store_merged(sMerge, quad_buf, tid_in_wg, w0, w1, w2, w3, inv_sum, row
             addr = row_ptr.toint(cutlass.Int64) + col0.to(cutlass.Int64) * cutlass.Int64(elem_bytes)
             if cutlass.const_expr(_FP32_PARTIALS):
                 for g in cutlass.range_constexpr(4):
-                    if cutlass.const_expr(d_v >= QUAD_O_COLS):
+                    if cutlass.const_expr(d_v >= pass_end):
                         st_global_v4(addr + cutlass.Int64(16 * g), outs[4 * g : 4 * g + 4], cutlass.Float32)
                     else:
                         if col0 + cutlass.Int32(4 * g + 3) < cutlass.Int32(d_v):
@@ -2186,14 +2233,14 @@ def _quad_store_merged(sMerge, quad_buf, tid_in_wg, w0, w1, w2, w3, inv_sum, row
                         write_only_types=[cutlass.Int32, cutlass.Int32],
                         read_only_args=[outs[8 * g + 4], outs[8 * g + 5], outs[8 * g + 6], outs[8 * g + 7]],
                     )
-                    if cutlass.const_expr(d_v >= QUAD_O_COLS):
+                    if cutlass.const_expr(d_v >= pass_end):
                         st_global_v4(addr + cutlass.Int64(16 * g), (w01, w23, w45, w67), cutlass.Int32)
                     else:
                         if col0 + cutlass.Int32(8 * g + 7) < cutlass.Int32(d_v):
                             st_global_v4(addr + cutlass.Int64(16 * g), (w01, w23, w45, w67), cutlass.Int32)
         else:
             for j in cutlass.range_constexpr(16):
-                if cutlass.const_expr(d_v >= QUAD_O_COLS):
+                if cutlass.const_expr(d_v >= pass_end):
                     oo[o_batch, q_row, row_head, col0 + cutlass.Int32(j)] = outs[j] if cutlass.const_expr(_FP32_PARTIALS) else outs[j].to(STORAGE_DTYPE)
                 else:
                     if col0 + cutlass.Int32(j) < cutlass.Int32(d_v):
@@ -2223,6 +2270,7 @@ def _correction_warp_group(
     sMerge=None,
     sAlpha=None,
     thd_origins=None,
+    sQuadStats=None,
 ):
     """Correction warp group: 4 warps x 32 lanes = 128 lanes, 1 lane per O row.
 
@@ -2352,8 +2400,9 @@ def _correction_warp_group(
 
         if cutlass.const_expr(QUAD):
             quad_tok = q_super_idx * cutlass.Int32(TOKENS_PER_TILE) + ((tid_in_wg % cutlass.Int32(QUAD_ROWS)) // cutlass.Int32(HEADS_PER_TILE))
+            quad_lane_live = quad_tok < seqlen_q
             total_max_scaled, total_sum, quad_w0, quad_w1, quad_w2, quad_w3 = _quad_stage_and_merge_stats(
-                sMerge, quad_buf, tid_in_wg, tmem_base_epi, total_max_scaled, total_sum, bars, bounds, quad_tok < seqlen_q
+                sMerge, sQuadStats, quad_buf, tid_in_wg, tmem_base_epi, total_max_scaled, total_sum, bars, bounds, quad_lane_live
             )
 
         inv_sum = cutlass.Float32(0.0)
@@ -2465,22 +2514,37 @@ def _correction_warp_group(
                     quad_zero = quad_zero | (bounds.right <= bounds.left)
                 if cutlass.const_expr(CFG.SEQ_Q_LENS_PRESENT):
                     quad_zero = quad_zero | row_trim
-            _quad_store_merged(
-                sMerge,
-                quad_buf,
-                tid_in_wg,
-                quad_w0,
-                quad_w1,
-                quad_w2,
-                quad_w3,
-                inv_sum,
-                quad_zero,
-                q_row_global < seqlen_q,
-                quad_batch,
-                q_row_global,
-                row_head_idx,
-                o_partial_f32 if cutlass.const_expr(_FP32_PARTIALS) else o_direct,
-            )
+            for quad_pass in cutlass.range_constexpr(QUAD_PASSES):
+                if cutlass.const_expr(quad_pass > 0):
+                    # Every lane has read the previous pass before this one overwrites the staging.
+                    nvvm.barrier_cta_sync(barrier_id=3, thread_count=32 * CFG.CORRECTION_WARPS)
+                    _quad_stage_o(sMerge, quad_buf, tid_in_wg, tmem_base_epi, quad_pass, bounds, quad_lane_live)
+                    if cutlass.const_expr(quad_pass == QUAD_PASSES - 1):
+                        bars.mb_o_empty[0].arrive()
+                    nvvm.barrier_cta_sync(barrier_id=3, thread_count=32 * CFG.CORRECTION_WARPS)
+                _quad_store_merged(
+                    sMerge,
+                    quad_buf,
+                    tid_in_wg,
+                    quad_w0,
+                    quad_w1,
+                    quad_w2,
+                    quad_w3,
+                    inv_sum,
+                    quad_zero,
+                    q_row_global < seqlen_q,
+                    quad_batch,
+                    q_row_global,
+                    row_head_idx,
+                    o_partial_f32 if cutlass.const_expr(_FP32_PARTIALS) else o_direct,
+                    quad_pass,
+                )
+            if cutlass.const_expr(QUAD_SLAB):
+                # The Q slab returns to the TMA-LDG warp (mb_q_o_alias) for an async-proxy refill: the proxy fence orders this lane's slab
+                # loads and stores before it (Rule 11).  An empty unit loaded no Q and staged nothing; its zero-weight reads discard the slab.
+                if cutlass.const_expr(not MAY_BE_EMPTY) or (bounds.right > bounds.left):
+                    nvvm.fence_proxy("async.shared", space="cta")
+                    bars.mb_q_o_alias[0].arrive()
         elif cutlass.const_expr(_FP32_PARTIALS):
             partial_batch = _partial_batch(batch_idx, split_idx, n_batch)
             partial_row = q_row_global

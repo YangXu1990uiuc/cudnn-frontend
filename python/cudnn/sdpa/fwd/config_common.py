@@ -216,9 +216,9 @@ class TemplateParams:
     # cache key, so one record must never name two kernels.  Set by
     # SdpaFwdDslSm100._d64_decode_tile, the twin of _decode_q_tile.
     decode_tile: bool = False
-    # The quadrant-cooperative softmax of the d64 decode tile (sm100/d64_f16_quadrant/kernel.py): the live Q rows (S_q x packed heads <= 32) are loaded into
-    # all four TMEM lane quadrants and each softmax warp owns a quarter of the key columns, the correction warps merging the four partials per unit.
-    # Needs decode_tile; set by SdpaFwdDslSm100._d64_decode_quad.
+    # The quadrant-cooperative softmax of the decode tile (sm100/d64_f16_quadrant/kernel.py, D64 and D128): the live Q rows (S_q x packed heads <= 32) are
+    # loaded into all four TMEM lane quadrants and each softmax warp owns a quarter of the key columns, the correction warps merging the four partials per
+    # unit.  Needs early_q, and decode_tile at d64 (the d128 decode tile is its cga1 width); set by SdpaFwdDslSm100._decode_quad.
     decode_quad: bool = False
     # The decode tile's early-Q form (sm100/d128_f16_single_q/kernel.py EARLY_Q): the Q slab is released by the last BMM1 of a unit instead of the O store's
     # return edge, and the correction warps store the half output straight from TMEM.  Claimed per arch, like exp2_fma_split: set by
@@ -473,8 +473,8 @@ def _validate_params(
         # The loader routes a decode_tile record to sm100/d128_f16_single_q/kernel.py (sm100/d64_f16_quadrant/kernel.py under decode_quad) at
         # d_flavor=64 (make_cfg_d64_decode); no other template consumes it.
         raise ValueError(f"{flavor}: decode_tile selects the d64 decode tile; this template does not consume it")
-    if k.decode_quad and not (k.decode_tile and k.early_q):
-        raise ValueError(f"{flavor}: decode_quad is the d64 decode tile's quadrant softmax; it needs decode_tile and early_q")
+    if k.decode_quad and not (k.early_q and (k.decode_tile or (flavor == "d128" and k.cta_mma == 1))):
+        raise ValueError(f"{flavor}: decode_quad is the decode tile's quadrant softmax; it needs decode_tile and early_q at d64, early_q and cga1 at d128")
     if k.dual_kv_stream and (flavor != "d128" or k.dtype_qkv > 1 or k.cta_mma != 1 or k.thd_varlen or k.pv_bf16):
         # Two KV streams over one Q tile: the per-tensor FP8 d128 pipeline at cga1
         # on a dense or paged graph (sm100/d128_fp8_dual_kv/kernel.py); nothing else

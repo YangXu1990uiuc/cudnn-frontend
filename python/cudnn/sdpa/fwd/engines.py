@@ -3509,7 +3509,8 @@ def _sm100_small_half_specs():
     quadrant = replace(
         multi_q,
         implementation=_half_quadrant.NAME,
-        d_shapes=frozenset({(64, 64)}),
+        # D64 serves its envelope; the contract admits D128 exactly.
+        d_shapes=frozenset({(64, 64), (128, 128)}),
         dense_only_d_shapes=frozenset(),
         mixed_fp8_kv_d_shapes=frozenset(),
         thd=False,

@@ -11340,3 +11340,39 @@ Sanitizers use `CUDNN_TEST_NO_ISOLATION=1`, `--report-api-errors no`,
 `--target-processes all`, `--error-exitcode 99`, and pytest `-m L0 -k
 'interleave128_boundaries or default_and_advertised_geometry' -s` on the
 ordinary GLU, H+amax layout and H+quant gate-order suites.
+
+## D128 quadrant decode (2026-12-02 PT)
+
+The quadrant body (`sdpa_fwd_sm100_d64_quadrant`, engine 20536) now serves
+exact D128 FP16/BF16 decode with at most 32 live query rows per packed unit.
+Its merge stages each quadrant's FP32 output partial through the Q slab in two
+64-column passes, and the next unit's Q load waits for the merge. Forward only;
+packing and split count are fixed during byte comparisons.
+
+`sdpa/frost/test_sdpa_fwd_decode_live_columns_determinism.py` gains three
+quadrant cases (BF16 Q2/G16 split1, FP16 Q1/G32 split2, BF16 Q4/G8 split4) beside
+the live-column ones, with the same paged sliding-window, sink, padded-Q and
+FP64 reference contract. Each case checks replay with fresh buffers, batch
+isolation, insertion, reordering, duplication and more than one device wave,
+and retained CUDA-graph replay with changed V, lengths and page maps. The warm
+refill case runs four thread blocks per SM, so each unit's Q load refills the
+slab the previous unit's merge read.
+
+Run on one NVIDIA DRIVE P2021 (cc 10.0, 68 SMs; CuTe DSL 4.8.0, CUDA 13.2
+toolkit, Torch 2.14.1+cu130, cuDNN 9.28.1.4) from branch
+`yanxu/sm100-d128-decode-quadrant` on develop `a1c0e91176`:
+
+- The determinism suite with the decode, explicit-engine and decode-tile
+  suites (`-m "L0 or L1"`): 247 passed, 7 skipped. The skips are the golden
+  checks, which have no record for this runtime; no golden was recorded.
+- Quadrant warm stress: 0 wrong of 256 warm and 256 poisoned launches per
+  dtype at 272 thread blocks; the unsafe-ring control failed 200 of 200.
+- Control for the slab gate: with the TMA-LDG warp released by the last BMM1
+  instead of the merge, the many-unit kernel case returned NaN.
+
+B200 and SM103 were not run for this record.
+
+```bash
+python -m pytest sdpa/frost/test_sdpa_fwd_decode_live_columns_determinism.py -m L0 -q -rs
+python -m pytest sdpa/frost/test_sdpa_fwd_decode_d128_sm100.py -m L0 -q -k quad
+```

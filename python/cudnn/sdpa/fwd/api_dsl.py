@@ -348,8 +348,6 @@ _SM100_DECODE_KERNEL_FILE = "sm100/d128_f16_single_q/kernel.py"
 _SM100_DECODE_FLAVOR = (128, 128)
 # Q rows one d64 decode tile covers (CfgD64Decode: TILES_Q=1 x TILE_M=128).
 _D64_DECODE_TILE_ROWS = 128
-# Live Q rows one TMEM lane quadrant holds: the d64 decode tile's quadrant softmax (TemplateParams.decode_quad) serves up to this many.
-_D64_QUAD_ROWS = 32
 # The cc the decode tile's early-Q form (TemplateParams.early_q) was measured on.  Positive gate: cc 10.7 loads the same tile (dense d128 decode, issue
 # #1472) and keeps the staged O store until a Rubin run says otherwise.
 _EARLY_Q_CC: frozenset[tuple[int, int]] = frozenset({(10, 0), (10, 3)})
@@ -4270,18 +4268,36 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             return self.packed_thd_split or fits
         return s_q * pack_g <= _D64_DECODE_TILE_ROWS
 
-    def _d64_decode_quad(self) -> bool:
-        """Whether the d64 decode tile runs its quadrant-cooperative softmax (``TemplateParams.decode_quad``).
+    def _decode_quad(self, params) -> bool:
+        """Whether the decode tile runs its quadrant-cooperative softmax (``TemplateParams.decode_quad``): the d64 decode tile, or the exact-D128 cga1
+        tile with early Q that is not the paged live-column (swap-AB) record.
 
         The live Q rows -- S_q x the packed group -- must fit one 32-row quadrant: the tile loads them into all four TMEM lane quadrants and each
         softmax warp owns a quarter of the key columns, which is what lifts the one-warp-owns-all-live-rows bound of a decode step.  A larger S_q
         keeps the 128-row tile's single-quadrant softmax.  Dense / paged, split or not, with or without a sink (not THD: the tile's THD legs keep the staged
-        O store the merge replaces).
+        O store the merge replaces).  heuristics.select_sm100_small_half_geometry is the graph path's twin.
         """
-        if not self._d64_decode_tile() or self.thd or tuple(self._device_cc) not in _EARLY_Q_CC:
+        from .kernels.sm100.d64_f16_quadrant.config import QUAD_ROWS
+
+        if self.thd or tuple(self._device_cc) not in _EARLY_Q_CC:
             return False
+        if not self._d64_decode_tile():
+            exact = (int(self.q_desc.shape[3]), int(self.v_desc.shape[3])) == _SM100_DECODE_FLAVOR
+            if not (
+                exact
+                and params.cta_mma == 1
+                and params.early_q
+                and not getattr(params, "decode_q_tile", 0)
+                and not self._fp8
+                and not self._mixed_fp8_kv
+                and self.bias_desc is None
+                and self.kv_mask_desc is None
+                and self.score_max_desc is None
+                and self.score_sum_exp_desc is None
+            ):
+                return False
         pack_g = (self.h_q // self.h_kv) if self.pack_gqa else 1
-        return int(self.s_q_max) * pack_g <= _D64_QUAD_ROWS
+        return int(self.s_q_max) * pack_g <= QUAD_ROWS
 
     def _decode_early_q(self, params) -> bool:
         """Whether the decode tile (sm100/d128_f16_single_q/kernel.py: the d64 decode tile, the d128 cga1 tile) takes its early-Q form (``TemplateParams.early_q``)
@@ -4588,8 +4604,6 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             params = replace(params, decode_tile=True)
         if self._decode_early_q(params):
             params = replace(params, early_q=True)
-        if self._d64_decode_tile():
-            params = replace(params, decode_quad=self._d64_decode_quad())
         if self._fp8_dual_kv_stream():
             params = replace(params, dual_kv_stream=True)
         if self.flavor == SM100_NATIVE_D576_SHAPE and not self._fp8:
@@ -4663,6 +4677,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             and self.score_sum_exp_desc is None
         ):
             params = Sm100DecodeTemplateParams(**vars(replace(params, decode_q_tile=16, dual_kv_stream=False)), decode_head_dim=128, decode_live_columns=8)
+        if self._decode_quad(params):
+            params = replace(params, decode_quad=True)
         return params
 
     def compile(self) -> None:

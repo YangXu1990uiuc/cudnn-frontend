@@ -2,8 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Replay, batch invariance and refill stress for half-width D128 decode.
 
+Up to eight live query rows run the live-column (swap-AB) body; up to 32 run
+the quadrant body, whose merge stages through the Q slab the next unit refills.
 This is forward-only coverage of the standalone API. Graph entry points are
-covered by test_sdpa_fwd_decode_live_columns_sm100; backward uses other kernels.
+covered by test_sdpa_fwd_decode_live_columns_sm100 and the small-half explicit
+engine tests; backward uses other kernels.
 """
 
 import pytest
@@ -13,8 +16,24 @@ from determinism_utils import assert_bitwise, assert_golden, assert_replays, sna
 from frost_test_utils import requires_dsl, requires_pre_rubin_blackwell
 
 pytestmark = [pytest.mark.L0, requires_pre_rubin_blackwell, requires_dsl]
-CASES = [(torch.float16, 1, 8, 128, 128, 1), (torch.bfloat16, 1, 8, 128, 128, 4), (torch.float16, 2, 4, 80, 120, 1), (torch.bfloat16, 2, 4, 128, 128, 4)]
-IDS = ["fp16-q1-g8-split1", "bf16-q1-g8-split4", "fp16-q2-g4-d80-v120", "bf16-q2-g4-split4"]
+CASES = [
+    (torch.float16, 1, 8, 128, 128, 1),
+    (torch.bfloat16, 1, 8, 128, 128, 4),
+    (torch.float16, 2, 4, 80, 120, 1),
+    (torch.bfloat16, 2, 4, 128, 128, 4),
+    (torch.bfloat16, 2, 16, 128, 128, 1),
+    (torch.float16, 1, 32, 128, 128, 2),
+    (torch.bfloat16, 4, 8, 128, 128, 4),
+]
+IDS = [
+    "fp16-q1-g8-split1",
+    "bf16-q1-g8-split4",
+    "fp16-q2-g4-d80-v120",
+    "bf16-q2-g4-split4",
+    "quad-bf16-q2-g16-split1",
+    "quad-fp16-q1-g32-split2",
+    "quad-bf16-q4-g8-split4",
+]
 
 
 def _runner(dtype, sq, h, d, dv, split):
@@ -95,9 +114,12 @@ def _runner(dtype, sq, h, d, dv, split):
             )
             api.check_support()
             api.compile()
-            assert api._k_mod.__file__.endswith("sm100/d256_f16_swap_ab/kernel.py")
             assert api._k_mod.CFG.TILE_K == api._k_mod.CFG.TILE_O == 128
-            assert api._k_mod.N_Q == 16 and api._k_mod.COLS == 8
+            if sq * h <= 8:
+                assert api._k_mod.__file__.endswith("sm100/d256_f16_swap_ab/kernel.py")
+                assert api._k_mod.N_Q == 16 and api._k_mod.COLS == 8
+            else:
+                assert api._k_mod.__file__.endswith("sm100/d64_f16_quadrant/kernel.py") and api._k_mod.QUAD_SLAB
             plans[b] = api
         api = plans[b]
         ws = torch.empty(max(api.scratch_workspace_bytes(), 1), dtype=torch.uint8, device="cuda")
@@ -175,21 +197,24 @@ def test_live_columns_golden(dtype, sq, h, d, dv, split):
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group("gpu_exclusive")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
-def test_live_columns_warm_refill(dtype):
+@pytest.mark.parametrize("body,sq,h", [("live-column", 1, 8), ("quadrant", 2, 16)], ids=["live_columns", "quadrant"])
+def test_live_columns_warm_refill(dtype, body, sq, h):
     from warm_stress import StressCase, assert_warm_stress
 
-    run, _, buffers, prepare = _runner(dtype, 1, 8, 128, 128, 1)
+    run, _, buffers, prepare = _runner(dtype, sq, h, 128, 128, 1)
     reference = snapshot(run([0]))
-    b = 4 * torch.cuda.get_device_properties(0).multi_processor_count
+    sm_count = torch.cuda.get_device_properties(0).multi_processor_count
+    b = 4 * sm_count
     t = buffers([0] * b)
     launch, _ = prepare(t)
     launch()
     expected = {name: value.expand((b,) + value.shape[1:]).contiguous() for name, value in reference.items()}
     assert_bitwise({name: t[name] for name in expected}, expected, "stress batch invariance")
-    # The 73-wide sliding window straddles two 128-key tiles at length 513;
-    # K/V alternate through the three-slot ring, so the first stage is refilled.
+    # Live columns: the 73-wide sliding window straddles two 128-key tiles at length 513; K/V alternate through the three-slot ring, so the first
+    # stage is refilled.  Quadrant: one CTA per SM runs about four units, and each unit's Q load refills the slab the previous merge read.
+    refills = 1 if body == "live-column" else b - sm_count
     assert_warm_stress(
-        StressCase("D128 live-column decode", launch, {name: t[name] for name in expected}, thread_blocks=b, refills_per_launch=1, reference=expected),
+        StressCase(f"D128 {body} decode", launch, {name: t[name] for name in expected}, thread_blocks=b, refills_per_launch=refills, reference=expected),
         warm=256,
         poisoned=256,
     )

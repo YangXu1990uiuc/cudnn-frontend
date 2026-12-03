@@ -215,7 +215,9 @@ def _run_graph(
     if 128 < d <= 256:
         selected_name = SWAP_AB if expect == DECODE else LOOKAHEAD
     elif 64 < d <= 128:
-        selected_name = SWAP_AB if expect == DECODE else "sdpa_fwd_sm100_d128_single_q" if expect == "decode_d128_f16" else "sdpa_fwd_sm100_d128_multi_q"
+        selected_name = {DECODE: SWAP_AB, "decode_d128_f16": "sdpa_fwd_sm100_d128_single_q", "decode_d64_f16_quadrant": "sdpa_fwd_sm100_d64_quadrant"}.get(
+            expect, "sdpa_fwd_sm100_d128_multi_q"
+        )
     elif 0 < d <= 64:
         selected_name = "sdpa_fwd_sm100_d64_quadrant" if expect == "decode_d64_f16_quadrant" else "sdpa_fwd_sm100_d128_single_q"
     else:

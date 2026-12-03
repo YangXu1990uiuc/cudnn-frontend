@@ -52,8 +52,8 @@ def test_quadrant_configuration_is_independent_of_single_q_and_legacy(monkeypatc
     from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q import config as single
 
     expected = asdict(legacy.CfgD64Decode())
-    assert quadrant.CfgD64Decode.__bases__ == (object,)
-    assert asdict(quadrant.CfgD64Decode()) == expected
+    assert quadrant.CfgQuadrant.__bases__ == (object,)
+    assert asdict(quadrant.CfgQuadrant()) == expected
 
     def forbidden(*args, **kwargs):
         raise AssertionError("quadrant configuration called another implementation")
@@ -62,17 +62,36 @@ def test_quadrant_configuration_is_independent_of_single_q_and_legacy(monkeypatc
         monkeypatch.setattr(module, "make_cfg_d64_decode", forbidden)
         monkeypatch.setattr(module, "_validate_cfg_d64_decode", forbidden)
         monkeypatch.setattr(module.CfgD64Decode, "STAGES_KV", 999)
-    cfg, _ = quadrant.make_cfg_d64_decode(quadrant.TemplateParams(d_flavor=64, cta_mma=1, decode_tile=True, decode_quad=True, early_q=True))
+    cfg, _ = quadrant.make_cfg_quadrant(quadrant.TemplateParams(d_flavor=64, cta_mma=1, decode_tile=True, decode_quad=True, early_q=True))
     assert cfg.TILE_K == cfg.TILE_O == 64
     assert cfg.TILES_Q == 1 and cfg.STAGES_KV == expected["STAGES_KV"]
+    assert not quadrant.quad_slab_staging(cfg)
+    cfg, _ = quadrant.make_cfg_quadrant(quadrant.TemplateParams(d_flavor=128, cta_mma=1, decode_quad=True, early_q=True, pack_gqa=True, qh_per_kh=16))
+    assert cfg.TILE_K == cfg.TILE_O == 128 and cfg.PACK_G == 16
+    assert cfg.TILES_Q == 1 and cfg.STAGES_KV == expected["STAGES_KV"]
+    # The D128 merge stages its O passes in the Q slab: one pass of four quadrants fills it, and only (max, sum) adds SMEM.
+    assert quadrant.quad_slab_staging(cfg)
+    assert cfg.TILE_M * cfg.TILE_K * cfg.BPE == 4 * quadrant.QUAD_ROWS * quadrant.QUAD_O_COLS * 4
+    assert quadrant._d128_smem_bytes(cfg) + quadrant.quad_merge_smem_bytes(cfg) <= quadrant._SM100_MAX_DYN_SMEM
 
 
-@pytest.mark.parametrize("changes", [{"decode_quad": False}, {"d_flavor": 128}, {"early_q": False}, {"decode_tile": False}])
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"decode_quad": False},
+        {"d_flavor": 192},
+        {"early_q": False},
+        {"decode_tile": False},
+        {"d_flavor": 128, "decode_tile": False, "early_q": False},
+        {"d_flavor": 128, "decode_tile": False, "cta_mma": 2},
+        {"d_flavor": 128, "decode_tile": False, "dtype_kv": 0},
+    ],
+)
 def test_quadrant_rejects_missing_cooperation_protocol(changes):
     args = dict(d_flavor=64, cta_mma=1, decode_tile=True, decode_quad=True, early_q=True)
     args.update(changes)
     with pytest.raises(ValueError, match="quadrant|decode_quad"):
-        quadrant.make_cfg_d64_decode(quadrant.TemplateParams(**args))
+        quadrant.make_cfg_quadrant(quadrant.TemplateParams(**args))
 
 
 def half_facts(**changes):
@@ -164,13 +183,26 @@ def test_fixed_multi_q_host_does_not_select_another_main_body(dim, monkeypatch):
     assert cfg.TILES_Q == 2 and not params.decode_tile and not params.decode_quad
 
 
+@pytest.mark.parametrize("dim", [64, 128])
 @pytest.mark.parametrize("ratio,rows,accepted", [(1, 32, True), (1, 33, False), (4, 8, True), (4, 9, False), (12, 1, False)])
-def test_quadrant_live_rows_are_a_safety_bound(ratio, rows, accepted):
+def test_quadrant_live_rows_are_a_safety_bound(ratio, rows, accepted, dim):
     from cudnn.sdpa.fwd.kernels.sm100.d64_f16_quadrant import contract
 
-    facts = half_facts(h_q=2 * ratio, s_q=rows)
+    facts = half_facts(h_q=2 * ratio, s_q=rows, d_qk=dim, d_v=dim)
     knobs = engines.SdpaFwdKnobs(cga=1, tile_m=128, pack_gqa=True)
     assert (contract.mismatch(facts, knobs) is None) is accepted
+
+
+def test_quadrant_admits_exact_d128_only():
+    from cudnn.sdpa.fwd.kernels.sm100.d64_f16_quadrant import contract
+
+    knobs = engines.SdpaFwdKnobs(cga=1, tile_m=128, pack_gqa=True)
+    assert contract.mismatch(half_facts(d_qk=128, d_v=128), knobs) is None
+    assert contract.mismatch(half_facts(d_qk=48, d_v=48), knobs) is None, "D64 keeps its envelope"
+    for dq, dv in ((96, 96), (128, 120), (120, 128)):
+        assert "exact D128" in contract.mismatch(half_facts(d_qk=dq, d_v=dv), knobs)
+    mixed = half_facts(d_qk=128, d_v=128, uniform_dtype=False, kv_dtype=cudnn.data_type.FP8_E4M3)
+    assert contract.mismatch(mixed, knobs) is not None
 
 
 def test_fixed_quadrant_host_cannot_become_single_q(monkeypatch):
@@ -180,11 +212,15 @@ def test_fixed_quadrant_host_cannot_become_single_q(monkeypatch):
         raise AssertionError("quadrant host re-entered performance policy")
 
     monkeypatch.setattr(heuristics, "select_sm100_small_half_geometry", forbidden)
-    selected = host.lower(None, half_facts(), None, lower_impl=lambda s, f, k, selected_kernel: selected_kernel, knob_type=engines.SdpaFwdKnobs)
-    params = selected.configure_params(own.TemplateParams())
-    assert selected.kernel_file.endswith("d64_f16_quadrant/kernel.py")
-    assert params.decode_quad and params.decode_tile and params.early_q
-    quadrant.make_cfg_d64_decode(params)
+    for dim in (64, 128):
+        selected = host.lower(
+            None, half_facts(d_qk=dim, d_v=dim), None, lower_impl=lambda s, f, k, selected_kernel: selected_kernel, knob_type=engines.SdpaFwdKnobs
+        )
+        params = selected.configure_params(own.TemplateParams())
+        assert selected.kernel_file.endswith("d64_f16_quadrant/kernel.py")
+        assert params.decode_quad and params.early_q and params.d_flavor == dim and params.decode_tile is (dim == 64)
+        cfg, _ = quadrant.make_cfg_quadrant(params)
+        assert cfg.TILE_K == cfg.TILE_O == dim
 
 
 @pytest.mark.parametrize(
@@ -219,7 +255,11 @@ def test_paged_half_swap_ab_keeps_physical_and_live_columns_separate():
         (64, 1, 129, False, "sdpa_fwd_sm100_d128_multi_q"),
         (64, 2, 1, False, "sdpa_fwd_sm100_d128_multi_q"),
         (128, 1, 8, True, "sdpa_fwd_sm100_d256_swap_ab"),
-        (128, 1, 9, True, "sdpa_fwd_sm100_d128_single_q"),
+        (128, 1, 9, True, "sdpa_fwd_sm100_d64_quadrant"),
+        (128, 1, 32, True, "sdpa_fwd_sm100_d64_quadrant"),
+        (128, 1, 33, True, "sdpa_fwd_sm100_d128_single_q"),
+        (128, 1, 1, False, "sdpa_fwd_sm100_d64_quadrant"),
+        (128, 1, 33, False, "sdpa_fwd_sm100_d128_single_q"),
     ],
 )
 def test_central_selection_retains_live_row_boundaries(shape, cga, sq, paged, expected):

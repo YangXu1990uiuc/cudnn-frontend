@@ -3,9 +3,9 @@
 
 """Fixed quadrant entry sharing the graph lowering framework."""
 
-from .contract import Geometry
+from .contract import geometry
 
 
 def lower(spec, facts, knobs, *, lower_impl, knob_type):
-    geometry = Geometry()
-    return lower_impl(spec, facts, geometry.canonical_knobs(knobs or knob_type()), selected_kernel=geometry)
+    selected = geometry(facts)
+    return lower_impl(spec, facts, selected.canonical_knobs(knobs or knob_type()), selected_kernel=selected)

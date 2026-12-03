@@ -28,6 +28,8 @@ pytestmark = [pytest.mark.L0, requires_dsl, requires_pre_rubin_blackwell]
         ("d64_f16_quadrant", 32, 8, 1, 1, True, True),
         ("d64_f16_quadrant", 64, 8, 1, 3, True, True),
         ("d64_f16_quadrant", 64, 32, 1, 1, False, False),
+        ("d64_f16_quadrant", 128, 8, 1, 3, True, True),
+        ("d64_f16_quadrant", 128, 32, 1, 1, False, False),
         ("d128_f16_multi_q", (40, 56), 129, 1, 1, False, False),
         ("d128_f16_multi_q", (80, 112), 129, 2, 3, True, True),
         ("d128_f16_single_q", (40, 56), 33, 1, 3, False, False),
@@ -194,6 +196,46 @@ def test_paged_swap_ab_record_and_live_columns(monkeypatch, dtype, split):
         dtype=dtype,
         stats=True,
         s_q=2,
+        pack_gqa=True,
+        replay=True,
+        record=record,
+        extra_checks=check,
+    )
+    assert checked
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("split", [1, 2])
+def test_paged_d128_quadrant_record(monkeypatch, dtype, split):
+    """Paged D128 decode at 32 live rows (S_q 2 x G 16) on the quadrant record: two-pass merge through the Q slab, retained replay."""
+    from cudnn.sdpa.fwd import heuristics
+    from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
+    import test_sdpa_fwd_paged_sm100 as paged
+
+    seen = _fixed_loader(monkeypatch, "d64_f16_quadrant")
+    monkeypatch.setattr(heuristics, "select_sm100_small_half_geometry", lambda *a, **kw: pytest.fail("fixed record reentered small-head selection"))
+    record = (20536, SdpaFwdKnobs(tile_m=128, tile_n=128, cga=1, sched_policy=0, pack_gqa=True, split_kv=split).to_public())
+    checked = []
+
+    def check(graph, *args):
+        assert graph.get_engine_and_knobs_at_index(graph._plan_index) == record
+        assert seen and seen[-1].CFG.TILE_O == 128 and seen[-1].QUAD_SLAB and seen[-1].CFG.SPLIT_KV == split
+        _check_retired_record(graph, 20536)
+        checked.append(True)
+
+    paged._run_graph(
+        3,
+        32,
+        2,
+        128,
+        16,
+        40,
+        [497, 512, 77],
+        True,
+        dtype=dtype,
+        stats=True,
+        s_q=2,
+        causal_br=True,
         pack_gqa=True,
         replay=True,
         record=record,

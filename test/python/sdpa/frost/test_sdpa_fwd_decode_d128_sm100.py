@@ -206,24 +206,48 @@ def test_decode_kernel_staged_o_store_without_early_q(splits, native_d64):
 
 
 @pytest.mark.L0
-def test_adapter_d64_decode_quad_gate():
-    """The d64 decode tile runs its quadrant softmax exactly when the live rows -- S_q x the packed group -- fit one 32-row lane quadrant, on a plan that
-    lowers onto the decode tile at all and is not THD (whose legs keep the staged O store the merge replaces).  Host-only: the method reads five attributes."""
+def test_adapter_decode_quad_gate():
+    """The standalone tier runs the quadrant softmax exactly when the live rows -- S_q x the packed group -- fit one 32-row lane quadrant, on a plan that
+    lowers onto the d64 decode tile or the exact-D128 cga1 tile with early Q, is not THD (whose legs keep the staged O store the merge replaces) and is not
+    the paged live-column swap-AB record.  Host-only: the method reads a handful of attributes."""
     from types import SimpleNamespace
 
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
 
-    def quad(h_q, h_kv, s_q, *, pack_gqa=True, thd=False, decode_tile=True, cc=(10, 0)):
-        me = SimpleNamespace(h_q=h_q, h_kv=h_kv, s_q_max=s_q, pack_gqa=pack_gqa, thd=thd, _device_cc=cc, _d64_decode_tile=lambda: decode_tile)
-        return SdpaFwdDslSm100._d64_decode_quad(me)
+    def quad(h_q, h_kv, s_q, *, pack_gqa=True, thd=False, decode_tile=True, cc=(10, 0), d=(64, 64), cga=1, early_q=True, decode_q_tile=0):
+        me = SimpleNamespace(
+            h_q=h_q,
+            h_kv=h_kv,
+            s_q_max=s_q,
+            pack_gqa=pack_gqa,
+            thd=thd,
+            _device_cc=cc,
+            _d64_decode_tile=lambda: decode_tile,
+            q_desc=SimpleNamespace(shape=(1, h_q, s_q, d[0])),
+            v_desc=SimpleNamespace(shape=(1, h_kv, 1, d[1])),
+            _fp8=False,
+            _mixed_fp8_kv=False,
+            bias_desc=None,
+            kv_mask_desc=None,
+            score_max_desc=None,
+            score_sum_exp_desc=None,
+        )
+        return SdpaFwdDslSm100._decode_quad(me, SimpleNamespace(cta_mma=cga, early_q=early_q, decode_q_tile=decode_q_tile))
 
     assert quad(64, 8, 1) and quad(64, 8, 4), "G = 8: one to four tokens fit 32 rows"
     assert not quad(64, 8, 5) and not quad(64, 8, 16), "past 32 rows the 128-row tile's single-quadrant softmax stays"
     assert quad(16, 1, 2) and not quad(16, 1, 3), "G = 16: two tokens"
     assert quad(64, 8, 32, pack_gqa=False) and not quad(64, 8, 33, pack_gqa=False), "unpacked: one row per token"
-    assert not quad(64, 8, 1, decode_tile=False), "a plan that is not the decode tile never carries the quadrant record"
+    assert not quad(64, 8, 1, decode_tile=False), "a plan that is not a decode tile never carries the quadrant record"
     assert not quad(64, 8, 1, thd=True)
     assert quad(64, 8, 1, cc=(10, 3)) and not quad(64, 8, 1, cc=(10, 7)), "early Q is claimed on the measured cc only; the quadrant softmax needs it"
+    d128 = dict(decode_tile=False, d=(128, 128))
+    assert quad(32, 2, 2, **d128) and quad(64, 8, 4, **d128), "D128 cga1 decode up to 32 live rows"
+    assert not quad(32, 2, 3, **d128), "past 32 rows D128 keeps the single-Q tile"
+    assert not quad(32, 2, 1, cga=2, **d128), "the cga2 prefill body is not the decode tile"
+    assert not quad(32, 2, 1, early_q=False, **d128), "the merge replaces the staged O store"
+    assert not quad(8, 2, 1, decode_q_tile=16, **d128), "the paged live-column record keeps its swap-AB body"
+    assert not quad(32, 2, 1, decode_tile=False, d=(96, 96)), "the D128 quadrant is exact D128"
 
 
 @pytest.mark.L0
@@ -326,6 +350,39 @@ def test_heuristics_propose_the_decode_tile_for_decode_and_mtp_shapes():
     assert all(p.knobs.cga == 1 for p in _plans(_facts(h_kv=8, d_qk=64, d_v=64)))
     # MHA decode (no group to pack).
     assert all(p.knobs.cga == 1 for p in _plans(_facts(h_q=8, h_kv=8)))
+
+
+@pytest.mark.L0
+def test_heuristics_route_decode_within_one_lane_quadrant_to_the_quadrant_body():
+    """Exact D128 cga1 decode whose live rows -- S_q x the packed group -- fit one 32-row lane quadrant selects the quadrant body, dense and paged
+    past the swap-AB live-column window, as D64 does.  More rows, a group that does not divide 32, a D128 envelope, the cga2 prefill body and a paged
+    graph of at most eight live rows keep their bodies; the recommended plans name the quadrant engine with the knobs the single-Q tile had."""
+    from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
+    from cudnn.sdpa.fwd.heuristics import select_sm100_small_half_geometry
+
+    quad, single = "sdpa_fwd_sm100_d64_quadrant", "sdpa_fwd_sm100_d128_single_q"
+
+    def picked(facts, *, pack=True, cga=1, split=1):
+        return select_sm100_small_half_geometry(facts, SdpaFwdKnobs(tile_m=128, tile_n=128, cga=cga, pack_gqa=pack, split_kv=split))
+
+    paged = dict(has_paged_kv=True, page_size=16)
+    for cc in ((10, 0), (10, 3)):
+        for facts, split in ((_facts(s_q=2, h_q=32, h_kv=2, device_cc=cc), 1), (_facts(s_q=2, h_q=32, h_kv=2, device_cc=cc, **paged), 2)):
+            selected = picked(facts, split=split)
+            assert (selected.implementation, selected.d_flavor) == (quad, 128), selected
+    assert picked(_facts(s_q=4, h_q=64, h_kv=8, **paged)).implementation == quad, "4 tokens x G = 8"
+    assert picked(_facts(s_q=32, h_q=8, h_kv=8), pack=False).implementation == quad, "unpacked: one row per token"
+    assert picked(_facts(s_q=3, h_q=32, h_kv=2)).implementation == single, "48 live rows"
+    assert picked(_facts(s_q=33, h_q=8, h_kv=8), pack=False).implementation == single
+    assert picked(_facts(h_q=96, h_kv=8)).implementation == single, "G = 12 does not divide the quadrant"
+    assert picked(_facts(h_q=32, h_kv=2, d_qk=96, d_v=96)).implementation == single, "the D128 quadrant is exact D128"
+    assert picked(_facts(h_q=32, h_kv=2), cga=2).implementation == "sdpa_fwd_sm100_d128_multi_q"
+    assert picked(_facts(h_q=8, h_kv=1, **paged)).implementation == "sdpa_fwd_sm100_d256_swap_ab", "eight paged live rows keep the live-column body"
+    d64 = picked(_facts(s_q=2, h_q=32, h_kv=2, d_qk=64, d_v=64))
+    assert (d64.implementation, d64.d_flavor) == (quad, 64)
+    plans = _plans(_facts(s_q=2, h_q=32, h_kv=2, **paged))
+    assert plans[0].engine_id == OFFERED[quad] and plans[0].knobs.cga == 1, plans[0]
+    assert all(p.engine_id != OFFERED[single] for p in plans if p.knobs.pack_gqa), plans
 
 
 @pytest.mark.L0
@@ -484,7 +541,8 @@ def _run_kernel(
     ``pack=None`` packs whenever the group shares a factor with the 128-row
     tile (the partial-PackGQA contract the kernel carries); ``expect_pack_g``
     pins the config's packed group.  ``native_d64`` runs the d64 flavor of the tile (``d_flavor=64, decode_tile``; ``d`` must be 64) instead of
-    the d128 envelope, with the exp2 MUFU / FMA split switched by ``exp2_split`` (what the adapter's cc 10.0 build sets) and the quadrant softmax by ``quad``.
+    the d128 envelope, with the exp2 MUFU / FMA split switched by ``exp2_split`` (what the adapter's cc 10.0 build sets).  ``quad`` runs the
+    quadrant softmax of either flavor.
     ``early_q`` is the adapter's measured-cc claim (cc 10.0 / 10.3): on by default here, off to drive the staged TMA O store an unmeasured part keeps.
     """
     import cutlass
@@ -549,6 +607,8 @@ def _run_kernel(
     if native_d64:
         assert d <= 64
         params = replace(params, d_flavor=64, decode_tile=True, exp2_fma_split=exp2_split, decode_quad=quad)
+    elif quad:
+        params = replace(params, decode_quad=True)
     if expect_pack_g is not None:
         cfg, _ = make_cfg_d128_decode(params)
         assert cfg.PACK_G == expect_pack_g, f"PACK_G={cfg.PACK_G} for G={G}, expected {expect_pack_g}"
@@ -820,14 +880,14 @@ def test_decode_kernel_sink_split_kv(paged):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("flavor", ["d128_direct", "d64_quad"])
+@pytest.mark.parametrize("flavor", ["d128_direct", "d64_quad", "d128_quad"])
 @pytest.mark.parametrize("paged", [True, False], ids=["paged", "dense"])
 def test_decode_kernel_sink_split_kv_keeps_padded_query_rows_dead(paged, flavor):
     """The dense padded-Q trim under a split sink: a row past its batch's Q length (every row of a batch with Q length 0) must land on O := 0 /
     LSE := -inf, not on the sink the combine folds into a VALID keyless row (the batch with no keys keeps LSE = sink) -- the partials of the two are the
     same (every split dead), so the combine takes the Q lengths.  The direct O store of the d128 form and the quadrant softmax of the d64 form both
     feed it; the second case runs the bottom-right causal MTP step with Stats in base 2."""
-    kw = dict(d=64, native_d64=True, quad=True) if flavor == "d64_quad" else {}
+    kw = {"d64_quad": dict(d=64, native_d64=True, quad=True), "d128_quad": dict(quad=True)}.get(flavor, {})
     _run_kernel(3, 8, 2, 16, 40, [600, 77, 0], hnd=False, splits=4, paged=paged, s_q=2, q_lens=[2, 1, 0], sink=0.7, dtype=torch.bfloat16, **kw)
     _run_kernel(
         3,
@@ -915,6 +975,11 @@ def test_decode_kernel_native_d64_exp2_split_keeps_dead_rows_dead(splits, s_q, l
 
 _QUAD_CASES = [
     dict(id="unsplit", B=3, H=8, KH=1, P=16, max_pages=40, lens=[600, 77, 1], splits=1),
+    dict(id="g32_page64_split2", B=2, H=32, KH=1, P=64, max_pages=20, lens=[1000, 77], splits=2),
+    dict(id="mtp2_g16_split2", B=3, H=32, KH=2, P=16, max_pages=40, lens=[600, 30, 129], splits=2, s_q=2, causal_br=True),
+    dict(
+        id="mtp4_g8_dense_fp16_split4", B=2, H=16, KH=2, P=16, max_pages=40, lens=[600, 300], splits=4, s_q=4, causal_br=True, paged=False, dtype=torch.float16
+    ),
     dict(id="split4", B=3, H=8, KH=2, P=16, max_pages=40, lens=[600, 77, 129], splits=4),
     dict(id="sink", B=3, H=8, KH=1, P=16, max_pages=40, lens=[600, 77, 1], splits=1, sink=True),
     dict(id="sink_underflow", B=3, H=8, KH=1, P=16, max_pages=40, lens=[600, 0, 77], splits=1, sink=-120.0),
@@ -936,20 +1001,27 @@ _QUAD_CASES = [
 ]
 
 
+# The D128 quadrant admits exact D128 only, so the D64 envelope cases stay on the D64 flavor.
+_QUAD_PARAMS = [
+    pytest.param(case, flavor, id=f"{case['id']}-d{flavor}") for flavor in (64, 128) for case in _QUAD_CASES if case.get("d", flavor) == flavor or flavor == 64
+]
+
+
 @pytest.mark.L0
-@pytest.mark.parametrize("case", _QUAD_CASES, ids=lambda c: c["id"])
-def test_decode_kernel_native_d64_quad_softmax(case):
-    """The quadrant-cooperative softmax of the d64 decode tile (``decode_quad``: the live rows replicated into all four TMEM lane quadrants, each softmax
-    warp owning a quarter of the keys, the correction warps merging the four partials per unit) against the same fp32 reference as every other form of the
-    tile: unsplit and split (fp32 partials), with and without a sink -- including the underflow sink and an empty sequence -- bottom-right MTP, a sliding
-    window, the padded-Q trim, the Stats variants, dense and paged, unpacked heads, a head dim under the tile width (the envelope), and a many-units
-    launch whose empty split ranges interleave with live units under the persistent scheduler."""
+@pytest.mark.parametrize("case,flavor", _QUAD_PARAMS)
+def test_decode_kernel_quad_softmax(case, flavor):
+    """The quadrant-cooperative softmax of the decode tile (``decode_quad``: the live rows replicated into all four TMEM lane quadrants, each softmax
+    warp owning a quarter of the keys, the correction warps merging the four partials per unit) at D64 and D128 against the same fp32 reference as every
+    other form of the tile: unsplit and split (fp32 partials), with and without a sink -- including the underflow sink and an empty sequence -- packed
+    groups 4 to 32, bottom-right MTP, a sliding window, the padded-Q trim, the Stats variants, dense and paged, unpacked heads, a head dim under the D64
+    tile width (the envelope), and a many-units launch whose empty split ranges interleave with live units under the persistent scheduler.  D128 merges
+    in two column passes through the Q slab, so the many-units case also covers the slab's return to the next unit's Q load."""
     case = dict(case)
     case.pop("id")
     B, H, KH, P, max_pages, lens, splits = (case.pop(k) for k in ("B", "H", "KH", "P", "max_pages", "lens", "splits"))
-    d = case.pop("d", 64)
+    d = case.pop("d", flavor)
     dtype = case.pop("dtype", torch.bfloat16)
-    _run_kernel(B, H, KH, P, max_pages, lens, True, splits, d=d, dtype=dtype, native_d64=True, quad=True, **case)
+    _run_kernel(B, H, KH, P, max_pages, lens, True, splits, d=d, dtype=dtype, native_d64=flavor == 64, quad=True, **case)
 
 
 @pytest.mark.L0

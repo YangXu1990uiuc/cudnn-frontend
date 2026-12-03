@@ -75,6 +75,16 @@ def test_live_columns_graph_features(feature, live_column_route):
         assert plan.knobs.split_kv > 1
 
 
-@pytest.mark.parametrize("sq,h,kh,page", [(1, 16, 1, 16), (9, 1, 1, 16), (1, 8, 1, 0)], ids=["g16", "q9", "dense"])
-def test_live_columns_keep_existing_routes(sq, h, kh, page):
-    _run_graph(B=2, H=h, KH=kh, s_q=sq, lens=[513, 129], d=128, page=page, expect="decode_d128_f16")
+@pytest.mark.parametrize(
+    "sq,h,kh,page,expect",
+    [
+        (1, 16, 1, 16, "decode_d64_f16_quadrant"),
+        (9, 1, 1, 16, "decode_d64_f16_quadrant"),
+        (1, 8, 1, 0, "decode_d64_f16_quadrant"),
+        (33, 1, 1, 16, "decode_d128_f16"),
+    ],
+    ids=["g16", "q9", "dense", "q33"],
+)
+def test_live_columns_keep_existing_routes(sq, h, kh, page, expect):
+    """Past eight paged live rows (or on dense K/V) D128 decode leaves the live-column body: up to 32 rows take the quadrant body, more the single-Q tile."""
+    _run_graph(B=2, H=h, KH=kh, s_q=sq, lens=[513, 129], d=128, page=page, expect=expect)
