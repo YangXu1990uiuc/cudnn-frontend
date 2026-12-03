@@ -57,6 +57,16 @@ def geometry(facts):
     return Geometry(d_flavor=64 if max(facts.d_qk, facts.d_v) <= 64 else 128)
 
 
+# The SM counts of the parts the D128 form is placed on by default (B200, B300). Grace-Blackwell boards (152 SMs) keep the single-Q tile
+# until the form is timed there; an explicit engine pin still admits it.
+D128_DEFAULT_SM_COUNTS = frozenset({148})
+
+
+def d128_default_part(sm_count):
+    """Whether default selection may place the D128 form on a part with ``sm_count`` SMs."""
+    return sm_count in D128_DEFAULT_SM_COUNTS
+
+
 def live_rows_fit(s_q, pack_g):
     """The live-row bound: a packed group dividing one lane quadrant, and at most that many rows."""
     return QUAD_ROWS % pack_g == 0 and 0 < s_q * pack_g <= QUAD_ROWS

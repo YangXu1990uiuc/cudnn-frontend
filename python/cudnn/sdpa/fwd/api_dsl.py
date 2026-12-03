@@ -4278,6 +4278,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         O store the merge replaces).  heuristics.select_sm100_small_half_geometry is the graph path's twin.
         """
         from .kernels.sm100.d64_f16_quadrant.config import QUAD_ROWS
+        from .kernels.sm100.d64_f16_quadrant.contract import d128_default_part
 
         if self.thd or tuple(self._device_cc) not in _EARLY_Q_CC:
             return False
@@ -4285,6 +4286,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             exact = (int(self.q_desc.shape[3]), int(self.v_desc.shape[3])) == _SM100_DECODE_FLAVOR
             if not (
                 exact
+                and d128_default_part(_device_sm_count(self.q_desc.device))
                 and params.cta_mma == 1
                 and params.early_q
                 and not getattr(params, "decode_q_tile", 0)

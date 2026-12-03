@@ -175,6 +175,15 @@ def _runner(dtype, sq, h, d, dv, split):
     return run, before, buffers, prepare
 
 
+@pytest.fixture(autouse=True)
+def _default_quadrant_part(monkeypatch):
+    """These tests exercise the decode bodies themselves; the D128 quadrant's default placement is per part (D128_DEFAULT_SM_COUNTS)."""
+    from cudnn.sdpa.fwd import api_dsl
+    from cudnn.sdpa.fwd.kernels.sm100.d64_f16_quadrant.contract import D128_DEFAULT_SM_COUNTS
+
+    monkeypatch.setattr(api_dsl, "_device_sm_count", lambda device: min(D128_DEFAULT_SM_COUNTS))
+
+
 @pytest.mark.parametrize("dtype,sq,h,d,dv,split", CASES, ids=IDS)
 def test_live_columns_replay_batch(dtype, sq, h, d, dv, split):
     run, _, _, _ = _runner(dtype, sq, h, d, dv, split)

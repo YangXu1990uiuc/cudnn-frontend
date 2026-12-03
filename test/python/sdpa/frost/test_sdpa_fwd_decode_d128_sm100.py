@@ -206,15 +206,17 @@ def test_decode_kernel_staged_o_store_without_early_q(splits, native_d64):
 
 
 @pytest.mark.L0
-def test_adapter_decode_quad_gate():
+def test_adapter_decode_quad_gate(monkeypatch):
     """The standalone tier runs the quadrant softmax exactly when the live rows -- S_q x the packed group -- fit one 32-row lane quadrant, on a plan that
     lowers onto the d64 decode tile or the exact-D128 cga1 tile with early Q, is not THD (whose legs keep the staged O store the merge replaces) and is not
     the paged live-column swap-AB record.  Host-only: the method reads a handful of attributes."""
     from types import SimpleNamespace
 
+    from cudnn.sdpa.fwd import api_dsl
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
 
-    def quad(h_q, h_kv, s_q, *, pack_gqa=True, thd=False, decode_tile=True, cc=(10, 0), d=(64, 64), cga=1, early_q=True, decode_q_tile=0):
+    def quad(h_q, h_kv, s_q, *, pack_gqa=True, thd=False, decode_tile=True, cc=(10, 0), d=(64, 64), cga=1, early_q=True, decode_q_tile=0, sms=148):
+        monkeypatch.setattr(api_dsl, "_device_sm_count", lambda device: sms)
         me = SimpleNamespace(
             h_q=h_q,
             h_kv=h_kv,
@@ -223,7 +225,7 @@ def test_adapter_decode_quad_gate():
             thd=thd,
             _device_cc=cc,
             _d64_decode_tile=lambda: decode_tile,
-            q_desc=SimpleNamespace(shape=(1, h_q, s_q, d[0])),
+            q_desc=SimpleNamespace(shape=(1, h_q, s_q, d[0]), device=None),
             v_desc=SimpleNamespace(shape=(1, h_kv, 1, d[1])),
             _fp8=False,
             _mixed_fp8_kv=False,
@@ -248,6 +250,7 @@ def test_adapter_decode_quad_gate():
     assert not quad(32, 2, 1, early_q=False, **d128), "the merge replaces the staged O store"
     assert not quad(8, 2, 1, decode_q_tile=16, **d128), "the paged live-column record keeps its swap-AB body"
     assert not quad(32, 2, 1, decode_tile=False, d=(96, 96)), "the D128 quadrant is exact D128"
+    assert not quad(32, 2, 1, sms=152, **d128) and quad(64, 8, 1, sms=152), "Grace-Blackwell boards keep the D128 single-Q tile, not the D64 quadrant"
 
 
 @pytest.mark.L0

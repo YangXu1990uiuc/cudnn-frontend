@@ -248,22 +248,24 @@ def test_paged_half_swap_ab_keeps_physical_and_live_columns_separate():
 
 
 @pytest.mark.parametrize(
-    "shape,cga,sq,paged,expected",
+    "shape,cga,sq,paged,sms,expected",
     [
-        (64, 1, 32, False, "sdpa_fwd_sm100_d64_quadrant"),
-        (64, 1, 33, False, "sdpa_fwd_sm100_d128_single_q"),
-        (64, 1, 129, False, "sdpa_fwd_sm100_d128_multi_q"),
-        (64, 2, 1, False, "sdpa_fwd_sm100_d128_multi_q"),
-        (128, 1, 8, True, "sdpa_fwd_sm100_d256_swap_ab"),
-        (128, 1, 9, True, "sdpa_fwd_sm100_d64_quadrant"),
-        (128, 1, 32, True, "sdpa_fwd_sm100_d64_quadrant"),
-        (128, 1, 33, True, "sdpa_fwd_sm100_d128_single_q"),
-        (128, 1, 1, False, "sdpa_fwd_sm100_d64_quadrant"),
-        (128, 1, 33, False, "sdpa_fwd_sm100_d128_single_q"),
+        (64, 1, 32, False, 148, "sdpa_fwd_sm100_d64_quadrant"),
+        (64, 1, 33, False, 148, "sdpa_fwd_sm100_d128_single_q"),
+        (64, 1, 129, False, 148, "sdpa_fwd_sm100_d128_multi_q"),
+        (64, 2, 1, False, 148, "sdpa_fwd_sm100_d128_multi_q"),
+        (128, 1, 8, True, 148, "sdpa_fwd_sm100_d256_swap_ab"),
+        (128, 1, 9, True, 148, "sdpa_fwd_sm100_d64_quadrant"),
+        (128, 1, 32, True, 148, "sdpa_fwd_sm100_d64_quadrant"),
+        (128, 1, 33, True, 148, "sdpa_fwd_sm100_d128_single_q"),
+        (128, 1, 1, False, 148, "sdpa_fwd_sm100_d64_quadrant"),
+        (128, 1, 33, False, 148, "sdpa_fwd_sm100_d128_single_q"),
+        (128, 1, 1, False, 152, "sdpa_fwd_sm100_d128_single_q"),  # a Grace-Blackwell board: not a default D128 quadrant part
+        (64, 1, 32, False, 152, "sdpa_fwd_sm100_d64_quadrant"),
     ],
 )
-def test_central_selection_retains_live_row_boundaries(shape, cga, sq, paged, expected):
-    facts = half_facts(d_qk=shape, d_v=shape, s_q=sq, has_paged_kv=paged)
+def test_central_selection_retains_live_row_boundaries(shape, cga, sq, paged, sms, expected):
+    facts = half_facts(d_qk=shape, d_v=shape, s_q=sq, has_paged_kv=paged, device_sm_count=sms)
     selected = heuristics.select_sm100_small_half_geometry(facts, engines.SdpaFwdKnobs(cga=cga, pack_gqa=False))
     assert selected.implementation == expected
 

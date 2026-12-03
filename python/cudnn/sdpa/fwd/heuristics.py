@@ -4136,7 +4136,7 @@ def select_sm100_small_half_geometry(facts, knobs):
     """
     from .kernels.sm100.small_half_contract import in_domain
     from .kernels.sm100.d128_f16_single_q.contract import small_geometry as single_q
-    from .kernels.sm100.d64_f16_quadrant.contract import geometry as quadrant, live_rows_fit
+    from .kernels.sm100.d64_f16_quadrant.contract import d128_default_part, geometry as quadrant, live_rows_fit
     from .kernels.sm100.d256_f16_contract import D256Geometry, SWAP_AB
 
     if not in_domain(facts):
@@ -4180,7 +4180,13 @@ def select_sm100_small_half_geometry(facts, knobs):
         return D256Geometry(SWAP_AB, 16, head_dim=128, live_columns=8, early_q=True)
     # The quadrant body takes the decode tile's dense-Q graphs whose live rows fit one lane quadrant: the D64 decode tile, or exact D128 on its
     # cga1 decode tile.
-    d128_decode_tile = (facts.d_qk, facts.d_v) == (128, 128) and cga == 1 and facts.uniform_dtype and not (facts.has_score_max or facts.has_score_sum_exp)
+    d128_decode_tile = (
+        (facts.d_qk, facts.d_v) == (128, 128)
+        and cga == 1
+        and facts.uniform_dtype
+        and not (facts.has_score_max or facts.has_score_sum_exp)
+        and d128_default_part(facts.device_sm_count)
+    )
     if (decode_tile or d128_decode_tile) and not facts.thd and live_rows_fit(facts.s_q, group):
         return quadrant(facts)
     if decode_tile or (flavor == (128, 128) and cga == 1 and (not facts.thd or split > 1)):

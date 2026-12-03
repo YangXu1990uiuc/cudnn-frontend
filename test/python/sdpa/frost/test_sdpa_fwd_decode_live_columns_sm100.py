@@ -87,4 +87,8 @@ def test_live_columns_graph_features(feature, live_column_route):
 )
 def test_live_columns_keep_existing_routes(sq, h, kh, page, expect):
     """Past eight paged live rows (or on dense K/V) D128 decode leaves the live-column body: up to 32 rows take the quadrant body, more the single-Q tile."""
+    from cudnn.sdpa.fwd.kernels.sm100.d64_f16_quadrant.contract import d128_default_part
+
+    if expect == "decode_d64_f16_quadrant" and not d128_default_part(torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count):
+        expect = "decode_d128_f16"  # a part the D128 quadrant is not placed on by default keeps the single-Q tile
     _run_graph(B=2, H=h, KH=kh, s_q=sq, lens=[513, 129], d=128, page=page, expect=expect)
