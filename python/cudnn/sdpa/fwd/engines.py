@@ -4779,7 +4779,7 @@ def _sm107_mxfp8_spec() -> EngineSpec:
             # stays on the row default cgas={2}: at cga1 its four SF tiles start
             # past the 256 KiB version-0 tcgen05 descriptor window and the UTCCP
             # would read Q data as scale factors.  See make_cfg_d192_mxfp8.
-            d_shapes=frozenset({(128, 128), (192, 128), (256, 256), (512, 512)}),
+            d_shapes=frozenset({(64, 64), (128, 128), (192, 128), (256, 256), (512, 512)}),
             d_pad_multiple=0,
             dtypes=frozenset({cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2}),
             out_dtypes=frozenset(
@@ -4793,7 +4793,7 @@ def _sm107_mxfp8_spec() -> EngineSpec:
             # fused with the f16 arm on stats-less graphs): every MXFP8 flavor carries both.  FLOAT is the
             # f32 pipeline.
             softmax_precisions=frozenset({cudnn.data_type.FLOAT, cudnn.data_type.HALF}),
-            attn_scale_prefolded_d_shapes=frozenset({(128, 128), (192, 128), (256, 256), (512, 512)}),
+            attn_scale_prefolded_d_shapes=frozenset({(64, 64), (128, 128), (192, 128), (256, 256), (512, 512)}),
             causal=True,
             bottom_right=True,
             right_band_widening=True,
@@ -4886,16 +4886,16 @@ def _sm107_mxfp8_spec() -> EngineSpec:
 
 def _sm107_mxfp8_owner_spec(implementation, host_lower) -> EngineSpec:
     """One SM107 MXFP8 body per native head shape; shared graph binding and launch construction."""
-    (shape,) = (s for s in _sm107_mxfp8.SHAPES if _sm107_mxfp8.owner_of_shape(s) == implementation)
+    shapes = frozenset(s for s in _sm107_mxfp8.SHAPES if _sm107_mxfp8.owner_of_shape(s) == implementation)
     legacy = _sm107_mxfp8_spec().capabilities
-    gated = shape in legacy.epilogue_gate_d_shapes
-    split = shape in legacy.split_d_shapes
+    gated = bool(shapes & legacy.epilogue_gate_d_shapes)
+    split = bool(shapes & legacy.split_d_shapes)
     capabilities = replace(
         legacy,
         implementation=implementation,
         delegated_exact=frozenset(),
         sm_hi=107,
-        d_shapes=frozenset({shape}),
+        d_shapes=shapes,
         d_pad_multiple=0,
         d_envelope_floors=(),
         epilogue_gate=gated,

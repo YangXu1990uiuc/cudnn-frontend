@@ -1519,6 +1519,7 @@ SM107_SOFTMAX_F16_FLAVORS = frozenset(
         "sm107 d192xd128",
         "sm107 d256",
         "sm107 d512",
+        "sm107 d64 mxfp8",
         "sm107 d128 mxfp8",
         "sm107 d192xd128 mxfp8",
         "sm107 d256 mxfp8",
@@ -1526,7 +1527,7 @@ SM107_SOFTMAX_F16_FLAVORS = frozenset(
     }
 )
 SM107_SCALE_PREFOLDED_FLAVORS = frozenset(
-    {"sm107 d128", "sm107 d192xd128", "sm107 d256", "sm107 d512", "sm107 d128 mxfp8", "sm107 d192xd128 mxfp8", "sm107 d256 mxfp8", "sm107 d512 mxfp8"}
+    {"sm107 d128", "sm107 d192xd128", "sm107 d256", "sm107 d512", "sm107 d64 mxfp8", "sm107 d128 mxfp8", "sm107 d192xd128 mxfp8", "sm107 d256 mxfp8", "sm107 d512 mxfp8"}
 )
 
 
@@ -2389,10 +2390,9 @@ def _make_cfg_d128_family(params: TemplateParams, *, flavor: str, tile_k: int, t
         )
     cls = {192: CfgD192, 128: CfgD128, 64: CfgD64, 32: CfgD32}[tile_k]
     if tile_k <= 64:
-        # Per-tensor FP8 can issue one Rubin K=64 MMA at the native D64 width.
-        # Block-scaled FP8 and D32 retain their existing larger envelope.
-        if params.dtype_qkv <= _DTYPE_E5M2 and (mxfp8 or tile_k != 64):
-            raise ValueError(f"{flavor}: quantized small head-dim tiles require per-tensor FP8 D64")
+        # Per-tensor FP8 and MXFP8 run the native D64 width (MXFP8 as SM100's D64 flavor does); D32 keeps the larger envelope.
+        if params.dtype_qkv <= _DTYPE_E5M2 and tile_k != 64:
+            raise ValueError(f"{flavor}: quantized small head-dim tiles require FP8 D64")
         if cta_mma not in SM107_SMALL_D_CGAS[(tile_k, tile_o)]:
             raise ValueError(
                 f"{flavor}: cta_mma={cta_mma} is outside the validated widths {sorted(SM107_SMALL_D_CGAS[(tile_k, tile_o)])} for TILE_O={tile_o}; "
@@ -2523,6 +2523,11 @@ def make_cfg_d128(params: TemplateParams) -> Tuple[CfgD128, TmaIters]:
 
 def make_cfg_d128_mxfp8(params: TemplateParams) -> Tuple[CfgD128, TmaIters]:
     return _make_cfg_d128_family(params, flavor="sm107 d128 mxfp8", tile_k=128, tile_o=128, mxfp8=True)
+
+
+def make_cfg_d64_mxfp8(params: TemplateParams) -> Tuple[CfgD128, TmaIters]:
+    """The native D64 flavor of ``sm107/d128_mxfp8_multi_q/kernel.py`` (``TemplateParams.d_flavor = 64``), as SM100's MXFP8 body has."""
+    return _make_cfg_d128_family(params, flavor="sm107 d64 mxfp8", tile_k=64, tile_o=64, mxfp8=True)
 
 
 def make_cfg_d192(params: TemplateParams) -> Tuple[CfgD192, TmaIters]:

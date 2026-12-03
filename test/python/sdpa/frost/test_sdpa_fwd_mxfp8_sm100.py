@@ -1230,13 +1230,12 @@ def test_mxfp8_masks(in_key, mask):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(_SM == 107, reason="the Rubin MXFP8 row has no d64 flavor (exact native shapes only: d_shapes without (64, 64), d_pad_multiple=0)")
 @pytest.mark.parametrize("in_key", _INS)
 @pytest.mark.parametrize("mask", list(_MASKS))
 @torch_fork_set_rng(seed=0)
 def test_mxfp8_d64_masks(in_key, mask):
     """The native d64 leg of the d128 MXFP8 kernel (TemplateParams.d_flavor=64,
-    gpt-oss class): every mask family at d_qk = d_v = 64, cga1, half output."""
+    gpt-oss class), on SM100 / SM103 and cc 10.7: every mask family at d_qk = d_v = 64, half output."""
     B, H, S = 2, 8, 256
     scale = 1.0 / math.sqrt(64)
     O, O_ref, _ = _run(B, H, H, S, in_key, torch.float16, scale=scale, sdpa_kwargs=_MASKS[mask], d_qk=64, d_v=64)
@@ -1530,7 +1529,7 @@ def test_mxfp8_dense_padding(in_key, causal):
 
 
 _RAGGED_TAIL_FLAVORS = [
-    pytest.param(64, 64, id="d64", marks=pytest.mark.skipif(_SM == 107, reason="the Rubin MXFP8 row has no d64 flavor")),
+    pytest.param(64, 64, id="d64"),
     pytest.param(128, 128, id="d128"),
     pytest.param(192, 128, id="d192_d128"),
     pytest.param(256, 256, id="d256"),
@@ -3095,7 +3094,7 @@ def test_mxfp8_thd_batched_setup(batch, cu_lens):
 @pytest.mark.parametrize(
     "d_qk,d_v",
     [
-        pytest.param(64, 64, marks=pytest.mark.skipif(_SM == 107, reason="the Rubin MXFP8 line has no D64 body")),
+        (64, 64),
         (128, 128),
         (192, 128),
         (256, 256),
