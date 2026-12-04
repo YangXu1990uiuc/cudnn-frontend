@@ -42,6 +42,24 @@ gs  = min( gs0 / row_amax, FLT_MAX ), or 1 when that is 0
 per_token_scale = 1 / gs
 ```
 
+## Stochastic rounding (NVFP4)
+
+`nvfp4_quantize_forward(..., rounding="sr", rng=(seed, offset))` rounds each E2M1 code up with probability equal to
+its distance from the lower code, so the dequantized value is unbiased. The block scales, and the per-token scale, are
+the nearest-even ones: only the codes differ from `rounding="rn"`. The `"rn"` kernels are unchanged.
+
+```text
+key     = (seed mod 2^32, seed >> 32)
+counter = (column // 16, row, offset mod 2^32, offset >> 32)      Philox4x32-10
+word q of the call -> rbits of cvt.rs.satfinite.e2m1x4.f32 for elements 16 * (column // 16) + 4q .. +3
+```
+
+- `rng` is a `(seed, offset)` pair of ints, or an int64 device tensor `[seed, offset]` that is read at launch, so a CUDA
+  graph replays with the tensor's current value. Advance `offset` between calls that need independent bits.
+- The bytes depend on `(input row, row index, seed, offset)` and on nothing else: not on the configuration, the SM count,
+  the layout or the rows after this one. A row moved to another index draws other bits.
+- The rows must number fewer than 2^32. `cvt.rs` exists on compute capability 10.0 and 10.3 (`sm_100a`, `sm_103a`).
+
 ## Use
 
 ```python

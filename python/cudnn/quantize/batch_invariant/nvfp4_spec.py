@@ -141,10 +141,15 @@ class Variant:
     ``per_token=True``: class ``nvfp4.quant.te.pertoken`` (the global scale is derived per row)."""
 
     per_token: bool = False
+    rounding: str = "rn"  # "sr": the element codes are rounded stochastically (``sr.py``); the scales stay nearest-even
+
+    @property
+    def sr(self) -> bool:
+        return self.rounding == "sr"
 
     @property
     def name(self) -> str:
-        return "nvfp4_quant" + ("_pertoken" if self.per_token else "")
+        return "nvfp4_quant" + ("_pertoken" if self.per_token else "") + ("_sr" if self.sr else "")
 
 
 PER_TENSOR = Variant()

@@ -50,6 +50,7 @@ from .blocks import (
 from .cute_ext import CuteF32
 from .cvt_fp8 import cvt_f32_to_e4m3
 from .layout import layout_name, sanitize_symbol_name
+from .sr import SR_GROUP, cvt_rs_f32x8_to_e2m1x8, rbits_words
 from .nvfp4_schedule import BLOCK, LANES, SF_COL_TILE, SF_ROW_TILE, QuantConfig
 from .nvfp4_spec import (
     PER_TENSOR,
@@ -360,6 +361,7 @@ class NvFP4QuantKernel:
         idX = cute.make_identity_tensor(mX.shape)
         idY = cute.make_identity_tensor(mY.shape)
         gs = mG[0]
+        rng = _rng_words(self, mG)
         half0 = (lane_idx % lpb) == 0
         sf_lane_off = _tile_sf_offsets(self, coords)
         for p in cutlass.range_constexpr(self.passes):
@@ -385,7 +387,11 @@ class NvFP4QuantKernel:
             )
             r_off = (r % 32) * 16 + (r // 32) * 4
             for kk in cutlass.range_constexpr(bpt):
-                sf_byte = _quantize_block(self, fp, frag, kk, state[self._key_for(kk)], gs, fy_words)
+                sr_at = None
+                if cutlass.const_expr(self.variant.sr):
+                    blk_g = bidx * tb + self.plan.digit_value("blk", coords, self._key_for(kk))
+                    sr_at = (rng, row, blk_g, lane_idx)
+                sf_byte = _quantize_block(self, fp, frag, kk, state[self._key_for(kk)], gs, fy_words, sr_at)
                 if half0:
                     sbuf[sf_lane_off[kk] + r_off] = sf_byte.to(Uint8)
             pY = _predicate(
@@ -486,6 +492,7 @@ class NvFP4QuantKernel:
         amax = [state[self._key_for(kk)] for kk in range(bpt)]  # the block amaxes (complete)
 
         g = mG[0]
+        rng = _rng_words(self, mG)
         if cutlass.const_expr(self.variant.per_token):
             ramax = canon.run(self.plan, dict(state), nxt, peers, fp)
             g, pts = row_scale_chain(fp, ramax, g)
@@ -505,7 +512,10 @@ class NvFP4QuantKernel:
         )
         half0 = (t % self.lpb) == 0
         for kk in cutlass.range_constexpr(bpt):
-            sf_byte = _quantize_block(self, fp, frag, kk, amax[kk], g, fy_words)
+            sr_at = None
+            if cutlass.const_expr(self.variant.sr):
+                sr_at = (rng, row, self.plan.digit_value("blk", coords, self._key_for(kk)), t)
+            sf_byte = _quantize_block(self, fp, frag, kk, amax[kk], g, fy_words, sr_at)
             blk = self.plan.digit_value("blk", coords, self._key_for(kk))
             if half0 & (blk < pcols) & (row < store_bound):
                 mS[self._sf_off(srow, blk, pcols)] = sf_byte.to(Uint8)
@@ -547,16 +557,34 @@ class _Loader:
         return leaf_value(CuteF32, self.frag[k._frag_index(kk, key[k.ri_elem])].to(Float32))
 
 
-def _quantize_block(k, fp, frag, kk: int, amax, g, fy_words):
+def _rng_words(k, mG):
+    """SR class: the ``(seed_lo, seed_hi, offset_lo, offset_hi)`` words stored after the global scale in ``mG``."""
+    if cutlass.const_expr(not k.variant.sr):
+        return None
+    words = cute.make_tensor(cute.recast_ptr(mG.iterator, dtype=Uint32), cute.make_layout((5,)))
+    return (words[1], words[2], words[3], words[4])
+
+
+def _quantize_block(k, fp, frag, kk: int, amax, g, fy_words, sr_at=None):
     """The per-block chain (``spec.sf_value`` -> e4m3 -> ``spec.inv_scale``) and the element chain
     (``spec.quant_pre`` -> e2m1 pack) of block ``kk`` of the span; writes the packed words, returns
-    the scale byte."""
+    the scale byte. ``sr_at = (rng, row, global block, lane in row)`` selects the stochastic conversion: a
+    thread's ``V`` elements start at ``(lane % lanes_per_block) * V`` within the block (``_tv_in``)."""
     V = k.V
     sf_byte, sf_d = cvt_f32_to_e4m3(sf_value(fp, amax, g))
     inv = inv_scale(fp, sf_d, g)
     ys = [quant_pre(fp, frag[k._frag_index(kk, v)].to(Float32), inv) for v in range(V)]
-    for q in range(V // 8):
-        fy_words[kk * (V // 8) + q] = cvt_f32x8_to_e2m1x8(*ys[8 * q : 8 * q + 8])
+    if sr_at is None:
+        for q in range(V // 8):
+            fy_words[kk * (V // 8) + q] = cvt_f32x8_to_e2m1x8(*ys[8 * q : 8 * q + 8])
+    else:
+        assert BLOCK == SR_GROUP
+        rng, row, blk, lane = sr_at
+        n_words = V // 4
+        base = None if k.lpb == 1 else (lane % k.lpb) * n_words
+        rb = rbits_words(blk, row.to(Uint32), rng, n_words=n_words, word_base=base)
+        for q in range(V // 8):
+            fy_words[kk * (V // 8) + q] = cvt_rs_f32x8_to_e2m1x8(*ys[8 * q : 8 * q + 8], rb[2 * q], rb[2 * q + 1])
     return sf_byte
 
 
@@ -618,7 +646,8 @@ def _compile_bucket(
         y = cute.runtime.make_fake_tensor(Uint8, (sym_m, sym_k2), (cute.sym_int64(divisibility=8), 1), assumed_align=8)
         s = cute.runtime.make_fake_tensor(Uint8, (sym_n,), (1,), assumed_align=16)
         p = cute.runtime.make_fake_tensor(Float32, (sym_m2,), (1,), assumed_align=4)
-        g = cute.runtime.make_fake_compact_tensor(Float32, (1,), assumed_align=16)
+        # the SR class stores its four rng words after the global scale (``_rng_words``)
+        g = cute.runtime.make_fake_compact_tensor(Float32, (5 if variant.sr else 1,), assumed_align=16)
         stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
         obj = NvFP4QuantKernel(dtype, Kbp, cfg, variant, layout)
         return compile_cached(

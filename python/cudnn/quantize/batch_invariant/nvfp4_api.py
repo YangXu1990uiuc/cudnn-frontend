@@ -28,7 +28,8 @@ from cudnn._tupledict import TupleDict
 from .api import MAX_ROW_BYTES, _check_device, _device_support_pdl, _require_cutedsl, _rows, _unsupported, device_sm_count, layout_of
 from .layout import padded_sf_cols, padded_sf_rows, sf_numel
 from .nvfp4_schedule import BLOCK, QuantConfig, default_config, num_blocks
-from .nvfp4_spec import PER_TENSOR, PER_TOKEN, Variant
+from .nvfp4_spec import Variant
+from .sr import ROUNDINGS, rng_state_tensor
 
 CLASS_NVFP4 = "nvfp4.quant"
 #: The compute capabilities the class is stated and tested for: SM100, SM103 and SM107.
@@ -55,6 +56,8 @@ def nvfp4_quantize_rows(
     config: Optional[QuantConfig] = None,
     enable_pdl: bool = False,
     sm_count: Optional[int] = None,
+    rounding: str = "rn",
+    rng=None,
 ):
     """Quantize ``a`` (bf16 / f16 / fp32, last dim ``K`` a multiple of 16) to NVFP4 (the fp32 input is the same class:
     the leaf is the fp32 value of the element after the exact widening, so the bf16 / f16 bits are unchanged).
@@ -64,7 +67,8 @@ def nvfp4_quantize_rows(
     ``per_token=True``: then it is the per-row fp32 scale and ``a_global_sf`` is the inverse base scale (TE: ``1 / (448 * 6)``);
     otherwise ``a_global_sf`` is the per-tensor global scale, an input (a host float or a 1-element fp32 device tensor).
     Bitwise identical for every ``config`` in :func:`nvfp4_schedule.all_valid_configs`, for every batch composition,
-    every SM count and the three layouts."""
+    every SM count and the three layouts. ``rounding="sr"`` rounds the codes stochastically with the random bits of
+    ``rng`` (``sr.py``: a ``(seed, offset)`` pair or an int64 device tensor ``[seed, offset]``)."""
     from .nvfp4_kernel import get_compiled_kernel
 
     if a.dtype not in _DTYPE_STR:
@@ -74,8 +78,18 @@ def nvfp4_quantize_rows(
     num_blocks(K)
     x2 = _rows(a, K, "input")
     M = x2.shape[0]
-    variant: Variant = PER_TOKEN if per_token else PER_TENSOR
+    if rounding not in ROUNDINGS:
+        raise ValueError(f"rounding {rounding!r} not supported ({', '.join(ROUNDINGS)})")
+    if (rounding == "sr") != (rng is not None):
+        raise ValueError("rng is required with rounding='sr' and accepted only there")
+    variant = Variant(per_token=per_token, rounding=rounding)
     gs = _scale_tensor(a_global_sf, a)
+    kgs = gs
+    if variant.sr:
+        if M >= 1 << 32:
+            raise ValueError("rounding='sr' keys the random bits on a 32-bit row index")
+        # the kernel reads the four rng words after the global scale (``nvfp4_kernel._rng_words``)
+        kgs = torch.cat([gs, rng_state_tensor(rng, a.device).view(torch.float32)])
     padded_M = padded_sf_rows(M, layout)
     nsf = sf_numel(M, K, BLOCK, layout)
     if out is None:
@@ -102,7 +116,7 @@ def nvfp4_quantize_rows(
         raise ValueError("the fp4 and sf output buffers must be 16-byte aligned")
     assert fp4.stride(0) % 8 == 0 or M == 1, "fp4 row stride must be a multiple of 8 bytes"
     kernel = get_compiled_kernel(_DTYPE_STR[a.dtype], K, config, variant, bool(enable_pdl), layout, a.device.index)
-    kernel(x2, fp4, sf, pts, gs, M, K, padded_M)
+    kernel(x2, fp4, sf, pts, kgs, M, K, padded_M)
     fp4 = fp4.view(*a.shape[:-1], K // 2)
     return fp4, sf, (pts if per_token else None)
 
@@ -116,6 +130,8 @@ def nvfp4_quantize_forward(
     *,
     config: Optional[QuantConfig] = None,
     sm_count: Optional[int] = None,
+    rounding: str = "rn",
+    rng=None,
 ) -> TupleDict:
     """Quantize ``input`` (bf16, f16 or fp32, shape ``(..., K)``, ``K`` a multiple of 16) to NVFP4.
 
@@ -132,7 +148,13 @@ def nvfp4_quantize_forward(
     A row's codes, scale bytes and per-token scale depend on the row alone: they are the same for any batch size, row
     position, tile configuration and SM count. ``config`` / ``sm_count`` force a configuration / another part's dispatcher
     pick (members of the enumerated space: the bits never depend on them). Runs on SM100, SM103 and SM107 on the current
-    stream of ``input.device``. Raises for any input outside the class; it never falls back."""
+    stream of ``input.device``. Raises for any input outside the class; it never falls back.
+
+    ``rounding="sr"`` rounds each code stochastically (up with probability equal to its distance from the lower code;
+    the scales are those of ``"rn"``). ``rng`` is then required: a ``(seed, offset)`` pair of ints, or an int64 device
+    tensor ``[seed, offset]`` read at launch (CUDA-graph replays see its current value). An element's random bits depend
+    on ``(seed, offset, row, column)`` alone, so the result is bitwise reproducible and batch invariant for a given
+    ``rng``; advance ``offset`` (or change ``seed``) between calls that must draw independent bits."""
     cls = CLASS_NVFP4 + (".pertoken" if per_token else "")
     _check_device(input.device, cls, NVFP4_QUANT_ARCHS)
     _require_cutedsl("NVFP4 quantization", input.device)
@@ -169,6 +191,10 @@ def nvfp4_quantize_forward(
         # An under-aligned storage offset or a row stride that is not a multiple of 16 bytes: the 16-byte vector loads
         # need both. The copy is a placement, not numerics.
         x2 = x2.clone(memory_format=torch.contiguous_format)
+    if rounding not in ROUNDINGS:
+        raise _unsupported(cls, f"rounding {rounding!r}", "'rn' or 'sr'")
+    if (rounding == "sr") != (rng is not None):
+        raise _unsupported(cls, f"rounding {rounding!r} with rng {'given' if rng is not None else 'None'}", "rng with rounding='sr' only")
     if enable_pdl is None:
         enable_pdl = _device_support_pdl(input.device)
     lead = input.shape[:-1]
@@ -179,7 +205,17 @@ def nvfp4_quantize_forward(
         if per_token:
             return TupleDict(fp4=fp4, sf=sf, per_token_scale=torch.empty(0, dtype=torch.float32, device=input.device))
         return TupleDict(fp4=fp4, sf=sf)
-    res = nvfp4_quantize_rows(x2, global_scale, layout, per_token=per_token, config=config, enable_pdl=bool(enable_pdl), sm_count=sm_count)
+    res = nvfp4_quantize_rows(
+        x2,
+        global_scale,
+        layout,
+        per_token=per_token,
+        config=config,
+        enable_pdl=bool(enable_pdl),
+        sm_count=sm_count,
+        rounding=rounding,
+        rng=rng,
+    )
     fp4, sf = res[0].view(*lead, K // 2), res[1].view(-1, pcols)
     if per_token:
         return TupleDict(fp4=fp4, sf=sf, per_token_scale=res[2])
