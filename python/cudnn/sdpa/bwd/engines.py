@@ -345,8 +345,7 @@ class Capabilities:
     rng_dump: bool = False
     score_max: bool = False
     score_sum_exp: bool = False
-    # Device ccs where the row serves a runtime attn_scale (a pass-by-value FP32 scalar read at every execute).
-    dynamic_scale: frozenset = frozenset()
+    dynamic_scale: bool = False
     unfuse_fma: bool = False
     seq_q_trim: bool = False
     right_band_widening: bool = False
@@ -638,7 +637,7 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
         (facts.has_rng_dump, capabilities.rng_dump, "rng_dump"),
         (facts.has_score_max, capabilities.score_max, "score_max"),
         (facts.has_score_sum_exp, capabilities.score_sum_exp, "score_sum_exp"),
-        (facts.dynamic_scale, facts.device_cc in capabilities.dynamic_scale, "tensor attn_scale"),
+        (facts.dynamic_scale, capabilities.dynamic_scale, "tensor attn_scale"),
         (facts.scale == 0.0, capabilities.zero_scale, "attn_scale = 0"),
         (facts.has_unfuse_fma, capabilities.unfuse_fma, "unfuse_fma"),
         (facts.seq_q_trim, capabilities.seq_q_trim, "seq_len_q without padding mask"),
@@ -657,10 +656,6 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
     ):
         if fact and not cap:
             return f"graph uses {label}, which this engine does not support"
-    if facts.dynamic_scale:
-        reason = ga.runtime_scale_decline(facts)
-        if reason is not None:
-            return reason
 
     reason = _thd_offsets_mismatch(capabilities, facts)
     if reason is not None:
@@ -1119,7 +1114,6 @@ def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any =
         dsink=facts.dsink_t if facts.has_dsink else None,
         bias=facts.bias_t if facts.has_bias else None,
         dbias=facts.dbias_t if facts.has_dbias else None,
-        attn_scale=facts.scale_t,
         **{"ragged_" + port: ro for port, (ro, _, _) in _ragged.items()},
     )
 
@@ -1132,7 +1126,7 @@ def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any =
         return SimpleNamespace(
             binding=binding,
             workspace_bytes=total_workspace_bytes,
-            prepared=PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale),
+            prepared=PreparedBwdLaunch(api._prepared, binding),
             default_stream=lambda: _cuda_driver().CUstream(torch.cuda.current_stream(api.q_desc.device).cuda_stream),
         )
 
@@ -1222,7 +1216,7 @@ def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any =
             dsink_tensor=dsink_buf,
             bias_tensor=bias_buf,
             dbias_tensor=dbias_buf,
-            scale_softmax=(ga.read_runtime_scale_buffer(resolved[id(binding.attn_scale)]) if facts.dynamic_scale else facts.scale),
+            scale_softmax=facts.scale,
             # Scratch comes from the CALLER's workspace (never allocated
             # here): the dispatch sized/validated it against workspace_bytes;
             # the adapter's carver re-validates so a direct call cannot
@@ -1471,10 +1465,7 @@ def _sm100_spec() -> EngineSpec:
 
 
 def _sm100_d512_role_split_spec() -> EngineSpec:
-    # The runtime attn_scale: measured against the backend on cc 10.0 (F16 gate); cc 10.3 after its own gate.
-    return explicit_engine(
-        _sm100_spec(), _sm100_d512_half.ROLE_SPLIT, partial(lower_dsl_bwd, api_type=_SM100_D512_ROLE_SPLIT), dynamic_scale=frozenset({(10, 0)})
-    )
+    return explicit_engine(_sm100_spec(), _sm100_d512_half.ROLE_SPLIT, partial(lower_dsl_bwd, api_type=_SM100_D512_ROLE_SPLIT))
 
 
 def _sm100_d512_two_by_two_spec() -> EngineSpec:
@@ -1858,7 +1849,7 @@ def _sm107_spec() -> EngineSpec:
 
 
 def _sm107_d256_native_spec() -> EngineSpec:
-    return explicit_engine(_sm107_spec(), _sm107_d256_half.NATIVE, partial(lower_dsl_bwd, api_type=_SM107_D256_NATIVE), dynamic_scale=frozenset({(10, 7)}))
+    return explicit_engine(_sm107_spec(), _sm107_d256_half.NATIVE, partial(lower_dsl_bwd, api_type=_SM107_D256_NATIVE))
 
 
 def _sm107_d256_two_by_two_spec() -> EngineSpec:
