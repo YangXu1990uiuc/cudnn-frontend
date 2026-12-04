@@ -1438,11 +1438,11 @@ def _natural_packed_dense_fwd(cfg):
 KNOWN_ISSUES = [
     # Paged + left window: NaN in V pages wholly before the request's window leaks through P = 0 in P.V.
     KnownIssue("NVBug 7201599", r"^eng\d+_", r"mismatches", lambda cfg, cc: _paged_window_nan(cfg, cc) and not cfg.batch_invariant),
-    # The unwritten rows past seq_len_kv inside the last live page are promised by the batch-invariant class only;
-    # these SM100-line rows still read them into P.V.
+    # NaN in the unwritten rows past seq_len_kv inside the last live page: these SM100-line rows still read them into P.V
+    # outside the batch-invariant class.
     KnownIssue(
         "#3194",
-        r"^sdpa_fwd_sm10[07]_(d128_multi_q|d128_single_q|d256_swap_ab|shared_single_q)",
+        r"^sdpa_fwd_sm10[07]_(d128_single_q|d256_swap_ab|shared_single_q)",
         r"mismatches",
         lambda cfg, cc: (cc in _SM10X or cc == (10, 7)) and _paged_window_nan(cfg, cc) and cfg.paged_nan_tail_rows and not cfg.batch_invariant,
     ),

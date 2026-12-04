@@ -208,6 +208,7 @@ from cudnn.frost.tile_dsl.barrier import (
     # `wait` (free fn) — still used for sched.mb_* (Sched is not in Bars yet;
     # only the per-kernel Bars NamedTuple was migrated to MBarrier in this step).
     wait,
+    wait_cluster_acquire,
 )
 from cudnn.frost.tile_dsl.scheduler import (
     Sched,
@@ -231,7 +232,7 @@ from cudnn.frost.tile_dsl.regtile import RegTile, vec_concat
 from cudnn.frost.tile_dsl.mma import desc_opaque, mma_ss, mma_ts, mma_ts_step
 from cudnn.sdpa.fwd.kernels.thd_origins import build_thd_origins, origin_tensors, origin_tma_slice
 from cudnn.frost.tile_dsl.thd import exit_if_dead_thd_cluster, thd_port_origin
-from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_load_paged_tile, tma_store_tile, tma_store_commit, tma_store_wait, tma_tensormap_acquire
+from cudnn.frost.tile_dsl.tma import st_shared_v4, tma_load_tile, tma_load_paged_tile, tma_store_tile, tma_store_commit, tma_store_wait, tma_tensormap_acquire
 from cudnn.frost.tile_dsl.handles import MmaDesc, SmemTile, GmemTileTma, tma_slice_runtime_desc
 from cudnn.frost.tile_dsl.tmem import tmem_alloc, tmem_dealloc
 from cudnn.frost.tile_dsl.mask import (
@@ -1061,6 +1062,8 @@ def _kernel(
             mb_v_full=replace(bars.mb_v_full, init_count=32 * CFG.CTA_MMA, producer=Producer.LEADER_RELEASE, scope=Scope.LEADER),
         )
 
+    # A tail tile's V: [0] this CTA's own half landed (local TMA); [1] (the leader's) the peer's half is zeroed.
+    v_tail_bars = cutlass.Array(cutlass.Int64, 2, alignment=16, space=cutlass.AddressSpace.smem) if cutlass.const_expr(ZERO_V_TAIL) else None
     tmem_ptr_i32 = cutlass.Array(cutlass.Int32, 1, alignment=16, space=cutlass.AddressSpace.smem)
 
     # tile_id_smem stride 8 Int32/stage (32 B) = 16 B try_cancel payload + 16 B padding.
@@ -1112,6 +1115,9 @@ def _kernel(
                 nvvm.mbarrier_init(sched.mb_read_tile_id.subview(s), READ_TILE_ARRIVERS_TOTAL)
             if cutlass.const_expr(MIXED_FP8_KV):
                 mb_kv_copy.init()
+            if cutlass.const_expr(ZERO_V_TAIL):
+                nvvm.mbarrier_init(v_tail_bars.subview(0), CFG.ONE_LANE)
+                nvvm.mbarrier_init(v_tail_bars.subview(1), CFG.ONE_LANE)
             bars.mb_tmem_dealloc.init()
             bars.mb_empty_mainloop.init()
             if cutlass.const_expr(_BIAS_RESIDENT):
@@ -1385,6 +1391,7 @@ def _kernel(
         _tmaldg_warp_group(
             sKV_copy=sKV_copy,
             mb_kv_copy=mb_kv_copy,
+            v_tail_bars=v_tail_bars,
             block_table_tensor=block_table_tensor,
             block_table_v_tensor=block_table_v_tensor,
             paged_hnd=paged_hnd,
@@ -1476,6 +1483,118 @@ _kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 # THD/predecode retains local schedulers and broadcast credits.
 if not CFG.THD_VARLEN:
     from cudnn.frost.tile_dsl.scheduler import read_tile_id_arrive_on_leader as read_tile_id_arrive
+
+
+# Rows past a paged row's KV length inside its last tile hold whatever the pool page holds: P = +0 there, but 0 * NaN would
+# still reach O, so that tile's V is zeroed past the length before the MMA reads it.
+ZERO_V_TAIL = PAGED_KV and not MIXED_FP8_KV and CFG.MASK_FLAGS != MASK_NONE
+_V_SUBTILES = (CFG.TILE_O // CFG.CTA_MMA) // (CFG.V_SWZ_BYTES // CFG.BPE)
+
+
+@cute.jit
+def _zero_v_tail(v_stage_base, row_lo):
+    """Zero key rows ``[row_lo, TILE_N)`` of this CTA's V stage: whole 128 B rows of every 64-column subtile (the swizzle only
+    permutes granules inside a row), then make the generic-proxy stores visible to the async proxy."""
+    lane = cute.arch.thread_idx()[0] % cutlass.Int32(32)
+    zero = cutlass.Int32(0)
+    sub_elems = CFG.V_SWZ_BYTES // CFG.BPE
+    row_granules = CFG.V_SWZ_BYTES // 16
+    per_sub = (cutlass.Int32(CFG.TILE_N) - row_lo) * cutlass.Int32(row_granules)
+    for g in cutlass.range(lane, per_sub * cutlass.Int32(_V_SUBTILES), 32, unroll=1):
+        sub = g // per_sub
+        rem = g - sub * per_sub
+        row = row_lo + rem // cutlass.Int32(row_granules)
+        elem = sub * cutlass.Int32(CFG.TILE_N * sub_elems) + row * cutlass.Int32(sub_elems) + (rem % cutlass.Int32(row_granules)) * cutlass.Int32(8)
+        st_shared_v4(v_stage_base.subview(elem).data_ptr(), (zero, zero, zero, zero), cutlass.Int32)
+    nvvm.fence_proxy("async.shared", space="cta")
+    nvvm.bar_warp_sync(cute.arch.FULL_MASK)
+
+
+@cute.jit
+def _paged_v_tile(
+    sv,
+    tma_v,
+    block_table_v_tensor,
+    batch_idx,
+    kv_head_idx,
+    n_pages_b,
+    first_page_b,
+    kv_tile,
+    v_col,
+    v_full,
+    tma_mcast_mask,
+    is_leader,
+    v_tail_bars,
+    phase,
+    row_lo,
+):
+    """One paged V tile onto ``v_full``.  The tail tile (``row_lo < TILE_N``) lands on this CTA's own barrier first, is zeroed
+    past ``row_lo``, and the leader, once the peer's half is zeroed too, completes ``v_full`` with no bytes (its count is the
+    arrive).  Returns the tail barriers' next phase."""
+    if row_lo < cutlass.Int32(CFG.TILE_N):
+        own = MBarrier(v_tail_bars, stages=1, init_count=CFG.ONE_LANE, producer=Producer.TMA_LOAD)
+        own.arrive(n_bytes=vBufferElems * CFG.BPE, pred=nvvm.elect_sync())
+        tma_load_paged_tile(
+            sv,
+            tma_v,
+            block_table_v_tensor,
+            batch_idx,
+            kv_head_idx,
+            n_pages_b,
+            kv_tile,
+            cutlass.Int32(0),
+            v_col,
+            own.smem_ptr,
+            None,
+            CFG.TILE_N,
+            PAGE_SIZE,
+            V_BOX_ROWS,
+            V_BOXES,
+            TMA_VO_GRANU_ELEMS,
+            1,
+            first_page_b=first_page_b,
+        )
+        own.wait(phase)
+        _zero_v_tail(sv.base, cute.math.max(row_lo, cutlass.Int32(0)))
+        if cutlass.const_expr(CFG.CTA_MMA == 2):
+            if is_leader:
+                wait_cluster_acquire(v_tail_bars.subview(1), phase)
+                v_full.arrive(n_bytes=0, pred=nvvm.elect_sync())
+            else:
+                nvvm.inline_ptx("fence.acq_rel.cluster;", read_only_args=[])
+                # The pair's leader is the CTA just below this one in the cluster.
+                MBarrier(v_tail_bars.subview(1), stages=1, init_count=CFG.ONE_LANE).arrive_on_peer(
+                    cute.arch.block_idx_in_cluster() - cutlass.Int32(1), pred=nvvm.elect_sync()
+                )
+        else:
+            v_full.arrive(n_bytes=0, pred=nvvm.elect_sync())
+        phase = phase ^ cutlass.Int32(1)
+    else:
+        if cutlass.const_expr(CFG.CTA_MMA == 2):
+            v_full.arrive(n_bytes=vTmaTransactionBytes, pred=is_leader & nvvm.elect_sync())
+        else:
+            v_full.arrive(n_bytes=vTmaTransactionBytes, pred=nvvm.elect_sync())
+        tma_load_paged_tile(
+            sv,
+            tma_v,
+            block_table_v_tensor,
+            batch_idx,
+            kv_head_idx,
+            n_pages_b,
+            kv_tile,
+            cutlass.Int32(0),
+            v_col,
+            v_full.smem_ptr,
+            tma_mcast_mask,
+            CFG.TILE_N,
+            PAGE_SIZE,
+            V_BOX_ROWS,
+            V_BOXES,
+            TMA_VO_GRANU_ELEMS,
+            CFG.CTA_MMA,
+            first_page_b=first_page_b,
+        )
+    return phase
 
 
 @cute.jit
@@ -1623,6 +1742,7 @@ def _tmaldg_warp_group(
     thd_origins=None,
     sKV_copy=None,
     mb_kv_copy=None,
+    v_tail_bars=None,
 ):
     """Unified TMA-LDG warp — cga1 / cga2 x MASK_NONE / PADDED / CAUSAL / SWA.
 
@@ -1642,6 +1762,7 @@ def _tmaldg_warp_group(
     """
     q_empty_phase = cutlass.Int32(1)
     kv_copy_phase = cutlass.Int32(0)
+    v_tail_phase = cutlass.Int32(0)
     kv_state = PipelineState.start(phase=1)
     # mb_bias_empty consumer phase, PRE-ARMED at 1 (P5 b): the first item's block is untouched, so the first wait must
     # return with no producer arrive.  Loop-carried like q_empty_phase; flips once per NON-empty item on both sides.
@@ -1886,6 +2007,24 @@ def _tmaldg_warp_group(
                     TMA_VO_GRANU_ELEMS,
                     CFG.V_SWZ_BYTES,
                 )
+            elif cutlass.const_expr(ZERO_V_TAIL):
+                v_tail_phase = _paged_v_tile(
+                    sV[kv_state.idx],
+                    tma_v,
+                    block_table_v_tensor,
+                    batch_idx,
+                    kv_head_idx,
+                    n_pages_b,
+                    first_page_b,
+                    kv_left,
+                    V_COL_OFFSET_PEER,
+                    bars.mb_v_full[kv_state.idx],
+                    tma_mcast_mask,
+                    is_leader,
+                    v_tail_bars,
+                    v_tail_phase,
+                    eff_seqlen_kv - kv_row_base,
+                )
             else:
                 if cutlass.const_expr(CFG.CTA_MMA == 2):
                     bars.mb_v_full[kv_state.idx].arrive(n_bytes=vTmaTransactionBytes, pred=is_leader & nvvm.elect_sync())
@@ -2035,6 +2174,24 @@ def _tmaldg_warp_group(
                         V_BOXES,
                         TMA_VO_GRANU_ELEMS,
                         CFG.V_SWZ_BYTES,
+                    )
+                elif cutlass.const_expr(ZERO_V_TAIL):
+                    v_tail_phase = _paged_v_tile(
+                        sV[kv_state.idx],
+                        tma_v,
+                        block_table_v_tensor,
+                        batch_idx,
+                        kv_head_idx,
+                        n_pages_b,
+                        first_page_b,
+                        kv_loop,
+                        V_COL_OFFSET_PEER,
+                        bars.mb_v_full[kv_state.idx],
+                        tma_mcast_mask,
+                        is_leader,
+                        v_tail_bars,
+                        v_tail_phase,
+                        eff_seqlen_kv - kv_row_base,
                     )
                 else:
                     if cutlass.const_expr(CFG.CTA_MMA == 2):
