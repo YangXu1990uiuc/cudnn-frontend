@@ -346,6 +346,8 @@ class Capabilities:
     score_max: bool = False
     score_sum_exp: bool = False
     dynamic_scale: bool = False
+    # Non-empty: the row declines every THD graph with this reason (a measured defect no graph fact predicts).
+    thd_decline_reason: str = ""
     unfuse_fma: bool = False
     seq_q_trim: bool = False
     right_band_widening: bool = False
@@ -493,6 +495,10 @@ def _thd_offsets_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts"
     return None
 
 
+# Tests that exercise a guarded row's kernel path set this; the public contract keeps the decline.
+_THD_GUARDS_LIFTED = False
+
+
 def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", requested: Any = None) -> Optional[str]:
     """First reason this engine is not a candidate for these facts and tuning
     knobs, or ``None`` when lowering should perform the final feasibility check.
@@ -519,6 +525,8 @@ def legal_implementations(capabilities: Capabilities, facts: "ga.SdpaGraphFacts"
 def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", requested: Any) -> Optional[str]:
     if facts.invalid:
         return facts.invalid
+    if facts.thd and capabilities.thd_decline_reason and not _THD_GUARDS_LIFTED:
+        return capabilities.thd_decline_reason
     if facts.mixed_qkv_ragged:
         return "nonpaged FROST SDPA requires Q, K, and V to be all dense or all ragged"
     if not facts.is_backward:
@@ -1464,12 +1472,25 @@ def _sm100_spec() -> EngineSpec:
     )
 
 
+_D512_THD_DECLINE = (
+    "THD: a dK/dV block of a (sequence, kv-head) can come back NaN for some per-sequence length combinations (offsets are device data, "
+    "so plan time cannot tell); declined until fixed, the backend serves"
+)
+
+
 def _sm100_d512_role_split_spec() -> EngineSpec:
-    return explicit_engine(_sm100_spec(), _sm100_d512_half.ROLE_SPLIT, partial(lower_dsl_bwd, api_type=_SM100_D512_ROLE_SPLIT))
+    return explicit_engine(
+        _sm100_spec(),
+        _sm100_d512_half.ROLE_SPLIT,
+        partial(lower_dsl_bwd, api_type=_SM100_D512_ROLE_SPLIT),
+        thd_decline_reason=_D512_THD_DECLINE,
+    )
 
 
 def _sm100_d512_two_by_two_spec() -> EngineSpec:
-    return explicit_engine(_sm100_spec(), _sm100_d512_half.TWO_BY_TWO, partial(lower_dsl_bwd, api_type=_SM100_D512_TWO_BY_TWO))
+    return explicit_engine(
+        _sm100_spec(), _sm100_d512_half.TWO_BY_TWO, partial(lower_dsl_bwd, api_type=_SM100_D512_TWO_BY_TWO), thd_decline_reason=_D512_THD_DECLINE
+    )
 
 
 def engine_name(arch: str = "sm120", fp8: bool = False, mxfp8: bool = False) -> str:
