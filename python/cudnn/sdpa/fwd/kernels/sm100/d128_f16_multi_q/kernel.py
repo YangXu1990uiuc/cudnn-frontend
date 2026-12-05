@@ -897,8 +897,6 @@ def _kernel(
             mb_v_full=replace(bars.mb_v_full, init_count=32 * CFG.CTA_MMA, producer=Producer.LEADER_RELEASE, scope=Scope.LEADER),
         )
 
-    # A tail tile's V: [0] this CTA's own half landed (local TMA); [1] (the leader's) the peer's half is zeroed.
-    v_tail_bars = cutlass.Array(cutlass.Int64, 2, alignment=16, space=cutlass.AddressSpace.smem) if cutlass.const_expr(ZERO_V_TAIL) else None
     tmem_ptr_i32 = cutlass.Array(cutlass.Int32, 1, alignment=16, space=cutlass.AddressSpace.smem)
 
     # tile_id_smem stride 8 Int32/stage (32 B) = 16 B try_cancel payload + 16 B padding.
@@ -912,6 +910,8 @@ def _kernel(
             "bidz_init": bidz,
         }
     )
+    # A tail tile's V: [0] this CTA's own half landed (local TMA); [1] (the leader's) the peer's half is zeroed.
+    v_tail_bars = cutlass.Array(cutlass.Int64, 2, alignment=16, space=cutlass.AddressSpace.smem) if cutlass.const_expr(ZERO_V_TAIL) else None
 
     # Scheduler mbar arrive count — stays kernel-local (sched is NOT in Bars).
     READ_TILE_ARRIVERS_TOTAL = ((CFG.SOFTMAX_WARPGROUPS * CFG.SOFTMAX_WG_WARPS) + CFG.CORRECTION_WARPS + 1 + 1) * CGA_SIZE + (CFG.CGA_M // CFG.CTA_MMA)
@@ -1282,14 +1282,14 @@ _V_SUBTILES = (CFG.TILE_O // CFG.CTA_MMA) // (CFG.V_SWZ_BYTES // CFG.BPE)
 
 
 @cute.jit
-def _zero_v_tail(v_stage_base, row_lo):
-    """Zero key rows ``[row_lo, TILE_N)`` of this CTA's V stage: whole 128 B rows of every 64-column subtile (the swizzle only
+def _zero_v_tail(v_stage_base, row_lo, row_hi):
+    """Zero key rows ``[row_lo, row_hi)`` of this CTA's V stage: whole 128 B rows of every 64-column subtile (the swizzle only
     permutes granules inside a row), then make the generic-proxy stores visible to the async proxy."""
     lane = cute.arch.thread_idx()[0] % cutlass.Int32(32)
     zero = cutlass.Int32(0)
     sub_elems = CFG.V_SWZ_BYTES // CFG.BPE
     row_granules = CFG.V_SWZ_BYTES // 16
-    per_sub = (cutlass.Int32(CFG.TILE_N) - row_lo) * cutlass.Int32(row_granules)
+    per_sub = (row_hi - row_lo) * cutlass.Int32(row_granules)
     for g in cutlass.range(lane, per_sub * cutlass.Int32(_V_SUBTILES), 32, unroll=1):
         sub = g // per_sub
         rem = g - sub * per_sub
@@ -1318,10 +1318,11 @@ def _paged_v_tile(
     phase,
     row_lo,
 ):
-    """One paged V tile onto ``v_full``.  The tail tile (``row_lo < TILE_N``) lands on this CTA's own barrier first, is zeroed
-    past ``row_lo``, and the leader, once the peer's half is zeroed too, completes ``v_full`` with no bytes (its count is the
-    arrive).  Returns the tail barriers' next phase."""
-    if row_lo < cutlass.Int32(CFG.TILE_N):
+    """One paged V tile onto ``v_full``.  A tile whose last live page is partly written (``row_lo`` inside it) lands on this
+    CTA's own barrier first and has that page's rows from ``row_lo`` zeroed (later slots are already zero-filled); the
+    leader, once the peer's half is zeroed too, completes ``v_full`` with no bytes (its count is the arrive).  Returns the
+    tail barriers' next phase."""
+    if (row_lo < cutlass.Int32(CFG.TILE_N)) & ((row_lo % cutlass.Int32(PAGE_SIZE)) != cutlass.Int32(0)):
         own = MBarrier(v_tail_bars, stages=1, init_count=CFG.ONE_LANE, producer=Producer.TMA_LOAD)
         own.arrive(n_bytes=vBufferElems * CFG.BPE, pred=nvvm.elect_sync())
         _paged_load_tile(
@@ -1343,7 +1344,8 @@ def _paged_v_tile(
             copy_cta_group=1,
         )
         own.wait(phase)
-        _zero_v_tail(sv.base, cute.math.max(row_lo, cutlass.Int32(0)))
+        row_hi = cute.math.min((row_lo // cutlass.Int32(PAGE_SIZE) + cutlass.Int32(1)) * cutlass.Int32(PAGE_SIZE), cutlass.Int32(CFG.TILE_N))
+        _zero_v_tail(sv.base, row_lo, row_hi)
         if cutlass.const_expr(CFG.CTA_MMA == 2):
             if is_leader:
                 wait_cluster_acquire(v_tail_bars.subview(1), phase)
