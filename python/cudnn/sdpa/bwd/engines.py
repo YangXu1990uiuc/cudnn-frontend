@@ -2430,6 +2430,7 @@ def _sm107_d512_spec() -> EngineSpec:
             thd_ragged_offsets=True,  # the SM100 chain's per-port token origins; stage 2's THD arm is the SM100 twin's
             decode=False,  # prefill chain: a 256-row q cluster per stage-2 work item
             layouts=frozenset({"bshd"}),  # broader graph layouts remain unvalidated on cc 10.7
+            thd_decline_reason=_D512_THD_DECLINE,
         ),
         lower=partial(lower_dsl_bwd, api_type=_SM107_D512),
     )

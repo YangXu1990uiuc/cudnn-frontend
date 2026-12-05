@@ -231,6 +231,7 @@ def test_runtime_scale_changes_between_executes(direction, engine, sms, d):
     [
         ("sdpa_bwd_sm100_d512_role_split", (100, 103), 512),
         ("sdpa_bwd_sm100_d512_2x2", (100, 103), 512),
+        ("sdpa_bwd_sm107_d512", (107,), 512),
         ("sdpa_bwd_sm107_d256_f16_4x1", (107,), 256),
     ],
 )
