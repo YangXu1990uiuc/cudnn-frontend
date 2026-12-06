@@ -50,8 +50,9 @@ def e2e_for(d: int) -> bool:
 
 
 def split_domain(facts) -> bool:
-    """Whether the split placement (KV_CHUNK_SPLIT) serves the graph: dense or padded queries."""
-    return not facts.thd
+    """Whether the split placement (KV_CHUNK_SPLIT) serves the graph: dense or padded queries, and THD queries at D128 (the
+    D64 quadrant's merged partial store is not THD-aware)."""
+    return not facts.thd or max(facts.d_qk, facts.d_v) > 64
 
 
 def chunk_count(facts) -> int:
@@ -107,8 +108,8 @@ def class_mismatch(facts, knobs):
         if knobs.pack_gqa and facts.thd and not _thd_pack_builds(facts):
             return "THD PackGQA on the fused single-Q body needs paged D128 with S_q > 1 on SM100"
         if knobs.kv_chunk_split:
-            if facts.thd:
-                return "KV_CHUNK_SPLIT serves dense or padded queries"
+            if not split_domain(facts):
+                return "KV_CHUNK_SPLIT serves dense or padded queries, and THD queries at D128"
             if knobs.split_kv not in (None, chunk_count(facts)):
                 return "KV_CHUNK_SPLIT runs one CTA per absolute 512-key chunk; SPLIT_KV is that count, never tuned"
         elif (knobs.split_kv or 1) != 1:
@@ -130,6 +131,6 @@ def lower(spec, facts, knobs, *, lower_impl, knob_type):
         knobs = replace(knobs, sched_policy=0)
     knobs = replace(knobs, split_kv=chunk_count(facts) if knobs.kv_chunk_split else 1)
     d_flavor = 64 if max(facts.d_qk, facts.d_v) <= 64 else 128
-    # Early Q release needs O out of the Q slab: the dense direct store or the split's partials; THD keeps the staged store.
-    geometry = Geometry(d_flavor=d_flavor, head_dim=128, early_q=not facts.thd)
+    # Early Q release needs O out of the Q slab: the dense direct store or the split's partials; fused THD keeps the staged store.
+    geometry = Geometry(d_flavor=d_flavor, head_dim=128, early_q=not facts.thd or knobs.split_kv > 1)
     return lower_impl(spec, facts, geometry.canonical_knobs(knobs), selected_kernel=geometry)

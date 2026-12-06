@@ -4569,7 +4569,8 @@ def _recommend_batch_invariant(kind, facts, offered):
             # A whole SM90 group leaves tile_m % G dead rows per tile.
             live_rows = tile_m - tile_m % pack_g if owner is _sm90_bi else tile_m
             units = facts.b * (facts.h_q // pack_g) * -(-facts.s_q * pack_g // live_rows)
-            if 2 * units <= (facts.device_sm_count or 132):
+            # A THD-Q split is offered, never led: its lead rule is placement's (measured per pack and split).
+            if 2 * units <= (facts.device_sm_count or 132) and not facts.thd:
                 splits = [True, False]
             elif bi_split_partial_bytes(facts, chunks) <= BI_SPLIT_ALTERNATIVE_BYTES:
                 splits = [False, True]

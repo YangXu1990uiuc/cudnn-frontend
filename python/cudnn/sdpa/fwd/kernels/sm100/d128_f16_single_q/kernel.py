@@ -2973,6 +2973,9 @@ def _correction_warp_group(
                     # Packed split partials, always natural-log. The final
                     # combine owns the caller's layout and Stats log base.
                     lse_arr[split_idx, row_head_idx, _stats_base + q_row_global] = lse_val
+                    if cutlass.const_expr(BI):
+                        # The batch-invariant split's (m, l) slabs: l in the plane SPLIT_KV past m's.
+                        lse_arr[split_idx + cutlass.Int32(SPLIT_KV), row_head_idx, _stats_base + q_row_global] = bi_l_store
                 elif cutlass.const_expr(len(lse_tensor.shape) == 2):
                     # token-major packed (T, H)
                     lse_arr[_stats_base + q_row_global, thd_stats_head] = lse_val

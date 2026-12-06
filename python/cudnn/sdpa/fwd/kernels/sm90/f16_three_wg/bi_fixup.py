@@ -287,9 +287,11 @@ def _fixup_thd_kernel(
     origin_offsets=None,
     origin_specs: cutlass.Constexpr = None,
     origin_caps=None,
+    ascending: cutlass.Constexpr[bool] = False,
 ):
     """THD-Q split: compact partials ``[split, token, head, D]`` and ``(ms, L)`` slabs ``[2 * split, head, token]``; one
-    warp folds one packed row (four rows per CTA), lane ``l`` owning columns ``l + 32 i``."""
+    warp folds one packed row (four rows per CTA), lane ``l`` owning columns ``l + 32 i``. Chunks fold in the fused walk's
+    order: descending (SM90) or ``ascending`` (the SM100 class)."""
     lane = cute.arch.thread_idx()[0] % 32
     row = cute.arch.block_idx()[0] * 4 + cute.arch.thread_idx()[0] // 32
     head = cute.arch.block_idx()[1]
@@ -327,22 +329,22 @@ def _fixup_thd_kernel(
         acc = cutlass.Array(cutlass.Float32, cols, alignment=4)
         for i in cutlass.range_constexpr(cols):
             acc[i] = zero
-        # GROUP slots load together; the fold visits them one by one in descending chunk order, the fused walk's.
+        # GROUP slots load together; the fold visits them one by one in the fused walk's chunk order.
         loaded_m = cutlass.Array(cutlass.Float32, GROUP, alignment=4)
         loaded_l = cutlass.Array(cutlass.Float32, GROUP, alignment=4)
         loaded_o = cutlass.Array(cutlass.Float32, GROUP * cols, alignment=4)
         for group in cutlass.range((n_splits + GROUP - 1) // GROUP, unroll=1):
             for k in cutlass.range_constexpr(GROUP):
-                chunk = n_splits - 1 - group * GROUP - k
+                chunk = group * GROUP + k if cutlass.const_expr(ascending) else n_splits - 1 - group * GROUP - k
                 loaded_m[k], loaded_l[k] = neg_inf, zero
-                if chunk >= 0:
+                if (chunk >= 0) & (chunk < n_splits):
                     loaded_m[k], loaded_l[k] = ml_partial[chunk, head, row], ml_partial[chunk + n_splits, head, row]
                     for i in cutlass.range_constexpr(cols):
                         d = lane + 32 * i
                         if d < d_v:
                             loaded_o[k * cols + i] = o_partial[chunk, row, head, d]
             for k in cutlass.range_constexpr(GROUP):
-                if n_splits - 1 - group * GROUP - k >= 0:
+                if group * GROUP + k < n_splits:
                     big_m, big_l, a1, a2 = bi_class.merge(big_m, big_l, loaded_m[k], loaded_l[k], one, -one)
                     for i in cutlass.range_constexpr(cols):
                         d = lane + 32 * i
@@ -381,6 +383,7 @@ def launch_thd(
     origin_specs=None,
     n_batch=0,
     origin_caps=None,
+    ascending: bool = False,
 ):
     """Trace the THD fixup inside a THD split host entry; the packed combine's arguments (``split_combine._launch_packed``)
     plus the partial O strides ``(split, token, head)``. ``problem_size`` is ``(1, H, T, D_v)`` with ``T`` the partial
@@ -414,6 +417,7 @@ def launch_thd(
         origin_offsets=offsets,
         origin_specs=origin_specs,
         origin_caps=origin_caps,
+        ascending=ascending,
     ).launch(grid=((T + 3) // 4, H, 1), block=[128, 1, 1], stream=stream)
 
 

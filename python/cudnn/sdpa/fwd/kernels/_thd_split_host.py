@@ -10,6 +10,7 @@ from cuda.bindings import driver as _cuda_driver
 
 from cudnn.frost.compiled_cache import compile_cached as _compile_cached
 from cudnn.sdpa.fwd.kernels.sm100.split_combine import _host_ptr_packed
+from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import bi_fixup
 
 
 @cute.jit
@@ -57,9 +58,10 @@ def host_independent_kv(
     The caller reserves bounded partial storage once. The native binder supplies
     compact partial-O strides: deriving TMA strides in this nested host fails
     the DSL 4.7.0 lowering. The live prefix total stays on the device and bounds
-    the combine. Partial Stats always use natural logs.
+    the combine. Partial Stats always use natural logs. A batch-invariant split stores raw chunk states and runs the
+    ordered fixup in place of the combine.
     """
-    d_qk, d_v, splits, stats_log2, has_sink = config
+    d_qk, d_v, splits, stats_log2, has_sink, batch_invariant = config
     b, qh, _kh, tq, _tkv, _ = problem_size
     tokens, heads = cutlass.Int64(tq), cutlass.Int64(qh)
     args = (
@@ -111,25 +113,47 @@ def host_independent_kv(
     final_stats_strides = (
         (cutlass.Int64(0), cutlass.Int64(lse_ext), cutlass.Int64(1)) if cutlass.const_expr(lse_kind == "head") else (cutlass.Int64(0), cutlass.Int64(1), heads)
     )
-    _host_ptr_packed(
-        o_partial_ptr,
-        lse_partial_ptr,
-        o_ptr,
-        lse_ptr,
-        (1, qh, tq, d_v),
-        cutlass.Int32(splits),
-        (cutlass.Int64(0), o_strides[1], o_strides[2], cutlass.Int64(1)),
-        final_stats_strides,
-        meta_ptr + cutlass.Int64(2) * cutlass.Int64(b),
-        stats_log2,
-        stream,
-        sinks_ptr=sinks_ptr if cutlass.const_expr(has_sink) else None,
-        prefetch_group=(2 if splits <= 2 else 4 if splits <= 4 else 8 if splits <= 8 else 16 if splits <= 16 else 0),
-        cu_q_ptr=meta_ptr + cutlass.Int64(b) if cutlass.const_expr(thd_origin_ptrs is not None) else None,
-        origin_ptrs=thd_origin_ptrs,
-        origin_specs=thd_origin_specs,
-        n_batch=cutlass.Int32(b),
-    )
+    if cutlass.const_expr(batch_invariant):
+        bi_fixup.launch_thd(
+            o_partial_ptr,
+            lse_partial_ptr,
+            o_ptr,
+            lse_ptr,
+            (1, qh, tq, d_v),
+            splits,
+            partial_o_strides,
+            (cutlass.Int64(0), o_strides[1], o_strides[2], cutlass.Int64(1)),
+            final_stats_strides,
+            meta_ptr + cutlass.Int64(2) * cutlass.Int64(b),
+            stats_log2,
+            stream,
+            sinks_ptr=sinks_ptr if cutlass.const_expr(has_sink) else None,
+            cu_q_ptr=meta_ptr + cutlass.Int64(b) if cutlass.const_expr(thd_origin_ptrs is not None) else None,
+            origin_ptrs=thd_origin_ptrs,
+            origin_specs=thd_origin_specs,
+            n_batch=cutlass.Int32(b),
+            ascending=True,
+        )
+    else:
+        _host_ptr_packed(
+            o_partial_ptr,
+            lse_partial_ptr,
+            o_ptr,
+            lse_ptr,
+            (1, qh, tq, d_v),
+            cutlass.Int32(splits),
+            (cutlass.Int64(0), o_strides[1], o_strides[2], cutlass.Int64(1)),
+            final_stats_strides,
+            meta_ptr + cutlass.Int64(2) * cutlass.Int64(b),
+            stats_log2,
+            stream,
+            sinks_ptr=sinks_ptr if cutlass.const_expr(has_sink) else None,
+            prefetch_group=(2 if splits <= 2 else 4 if splits <= 4 else 8 if splits <= 8 else 16 if splits <= 16 else 0),
+            cu_q_ptr=meta_ptr + cutlass.Int64(b) if cutlass.const_expr(thd_origin_ptrs is not None) else None,
+            origin_ptrs=thd_origin_ptrs,
+            origin_specs=thd_origin_specs,
+            n_batch=cutlass.Int32(b),
+        )
 
 
 @cute.jit
@@ -265,7 +289,7 @@ def compile_host(
         i32,
         paged_hnd,
         kernel_host,
-        (cfg.TILE_K, cfg.TILE_O, cfg.SPLIT_KV, bool(cfg.STATS_LOG2), bool(has_sink)),
+        (cfg.TILE_K, cfg.TILE_O, cfg.SPLIT_KV, bool(cfg.STATS_LOG2), bool(has_sink), bool(getattr(cfg, "BI", 0))),
         ragged_q_slots,
         gate_slots,
         thd_origin_ptrs=(

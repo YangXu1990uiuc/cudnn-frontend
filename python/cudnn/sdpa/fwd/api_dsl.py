@@ -2697,7 +2697,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 selected is None or not (selected.implementation in (_sm100_bi.NAME, _sm107_bi.NAME) or getattr(selected, "bi", False)),
                 "SM100 batch-invariant SDPA runs the class's single-Q or swap-AB placement",
             )
-            self._not_implemented_error_if(self.thd and self.split_kv > 1, "SM100 batch-invariant THD queries run the fused fold")
+            self._not_implemented_error_if(
+                self.thd and self.split_kv > 1 and max(d_qk, d_v) <= 64, "SM100 batch-invariant THD queries split at D128; D64 runs the fused fold"
+            )
             self._not_implemented_error_if(
                 not (self.scale_softmax is None or self.scale_softmax > 0), "SM100 batch-invariant SDPA requires a positive attn_scale"
             )
@@ -5628,7 +5630,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             capacity = b * self.s_q_max
             if self.max_total_seq_len_q is not None:
                 capacity = min(capacity, self.max_total_seq_len_q)
-            return thd_split_workspace(base, self.split_kv, capacity, qh, self.head_dim_v)
+            return thd_split_workspace(base, self.split_kv, capacity, qh, self.head_dim_v, stats_slabs=2 if self._bi_split() else 1)
         # The batch-invariant D256 prefill's merged-O scratch follows the metadata (base is 16-byte aligned).
         return None, base + self._bi_om_bytes()
 

@@ -19,11 +19,11 @@ import cudnn
 from frost_test_utils import _SM, requires_dsl
 
 # Per arch: the class's engine, whether it serves THD queries, its head dims besides 128, and whether its split
-# placement serves THD queries over paged K/V.
+# placement serves THD queries (D128).
 _CLASSES = {
     90: ("sdpa_fwd_sm90_bi", True, (64, 256, 512, (192, 128)), True),
-    100: ("sdpa_fwd_sm100_bi", True, (64, 256), False),
-    103: ("sdpa_fwd_sm100_bi", True, (64, 256), False),
+    100: ("sdpa_fwd_sm100_bi", True, (64, 256), True),
+    103: ("sdpa_fwd_sm100_bi", True, (64, 256), True),
     107: ("sdpa_fwd_sm107_bi", True, (64,), False),
 }
 pytestmark = [requires_dsl, pytest.mark.skipif(_SM not in _CLASSES, reason="requires native SM90, SM100, SM103 or SM107")]
@@ -826,6 +826,58 @@ def test_whole_group_pack_matches_the_fused_rows(h_q, monkeypatch):
             packed += run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.PACK_GQA, 0) == 1
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
     assert packed >= 2, packed
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(not THD_SPLIT or _SM == 90, reason="the SM100 class's THD-Q split placement")
+@pytest.mark.parametrize("page", [None, 16], ids=["ragged_kv", "paged_kv"])
+def test_thd_chunk_split_keeps_the_fused_rows(page):
+    """THD-Q prefill and chunked prefill over ragged or paged K/V, with a sink and a window: every offered plan, the split
+    placement (one absolute 512-key chunk per CTA, then the ascending fixup) among them, stores the dense fused rows.
+    Mixed lengths leave the short sequences' later chunks empty."""
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d)
+    sink = torch.linspace(-3.0, 3.0, H_Q, device="cuda")
+    n = reqs[0][0].shape[0]
+    for window in (None, 200):
+        reference = _dense(reqs, _full(reqs), d, dtype, sink=sink, window=window).launch()
+        for label, segments in (("prefill", _full(reqs)), ("chunked prefill", [(0, 512, n), (1, 0, 300), (2, 0, 64), (0, 700, 1025), (3, 0, 1)])):
+            run = _thd(reqs, segments, d, dtype, sink=sink, window=window, page=page)
+            split = [p for p in run.plans if run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1]
+            assert split, f"{label}: no split plan offered"
+            for plan in run.plans:
+                _assert_rows_equal(reference, run.launch(plan), f"{label}, window {window}, plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(not THD_SPLIT or _SM == 90, reason="the SM100 class's THD-Q split placement")
+def test_thd_chunk_split_under_warm_stress():
+    """The THD-Q split: chunk states in the partial slabs, then the fixup over packed rows. Warm launches and launches
+    behind a shared-memory poison store the fused plan's bytes."""
+    import warm_stress
+
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d)
+    segments = _full(reqs) * 24
+    fused = _thd(reqs, segments, d, dtype, page=16)
+    run = _thd(reqs, segments, d, dtype, page=16)
+    split = [p for p in run.plans if run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1]
+    assert split, "no split plan offered"
+    fused.launch(0)
+    run.launch(split[0])
+    knobs = run.g.get_engine_and_knobs_at_index(split[0])[1]
+    chunks = knobs[cudnn.knob_type.SPLIT_KV]
+    # One CTA per (sequence, query tile, head, chunk); each walks at most one chunk of four 128-key tiles.
+    tiles = sum(-(-q.shape[0] // 128) for r, _, _ in segments for q in [reqs[r][0]])
+    case = warm_stress.StressCase(
+        name="BI THD-Q chunk split (paged prefill, page 16)",
+        launch=lambda: run.g.execute(run.vp, run.ws),
+        outputs={"o": run.out["o"], "stats": run.out["stats"]},
+        thread_blocks=tiles * H_Q * chunks,
+        refills_per_launch=tiles * H_Q * 4,
+        reference={"o": fused.out["o"].clone(), "stats": fused.out["stats"].clone()},
+    )
+    warm_stress.assert_warm_stress(case)
 
 
 @pytest.mark.L0
