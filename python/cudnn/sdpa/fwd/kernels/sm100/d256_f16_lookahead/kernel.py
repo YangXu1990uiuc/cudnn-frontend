@@ -820,14 +820,18 @@ def _gather4_tile(
     hint = opaque_i64(TMA_L2_EVICT_LAST)
     granu = smem_tile.tma_granu_elems
     head_rows = kv_head_idx * s_head
+    # A quad starts at a multiple of 4 (row_off is 0 or the peer's half), so it covers 4 // PAGE_SIZE whole pages: one table
+    # load per page, and key k's row in its page is the constant k % PAGE_SIZE. A load per key spills registers at pages 2 and 4.
+    slot_base = (kv_tile * cutlass.Int32(CFG.TILE_N) + row_off) // cutlass.Int32(PAGE_SIZE)
     for qd in cutlass.range_constexpr(rows // 4):
         r = []
-        for k in cutlass.range_constexpr(4):
-            g = kv_tile * cutlass.Int32(CFG.TILE_N) + row_off + cutlass.Int32(qd * 4 + k)
-            slot = g // cutlass.Int32(PAGE_SIZE)
-            page = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
-            row = page * s_page + (g % cutlass.Int32(PAGE_SIZE)) * s_row + head_rows
-            r.append(cutlass.Int32(arith.select((slot < n_pages_b).ir_value(), row.ir_value(), cutlass.Int32(-1).ir_value())))
+        for j in cutlass.range_constexpr(4 // PAGE_SIZE):
+            slot = slot_base + cutlass.Int32(qd * (4 // PAGE_SIZE) + j)
+            page_row = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)]) * s_page + head_rows
+            live = (slot < n_pages_b).ir_value()
+            for k in cutlass.range_constexpr(PAGE_SIZE):
+                row = page_row + cutlass.Int32(k) * s_row
+                r.append(cutlass.Int32(arith.select(live, row.ir_value(), cutlass.Int32(-1).ir_value())))
         for i in cutlass.range_constexpr(smem_tile.tma_loads_per_tile):
             if nvvm.elect_sync():
                 tma_gather4(
