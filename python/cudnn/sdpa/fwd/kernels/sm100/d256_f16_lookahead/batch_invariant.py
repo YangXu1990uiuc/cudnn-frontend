@@ -40,6 +40,10 @@ def mismatch(facts, knobs):
             return "the batch-invariant class computes the softmax in FP32"
     if facts.scale is not None and not facts.scale > 0:
         return "the batch-invariant class requires a positive attn_scale"
+    if facts.has_paged_kv and facts.page_size in (1, 2, 4):
+        why = _small_page_mismatch(facts)
+        if why is not None:
+            return why
     if knobs is not None:
         if knobs.tile_m not in (None, QUERY_TILE) or knobs.tile_n not in (None, 128):
             return "the batch-invariant lookahead placement is the 128-row tile over 128-key tiles"
@@ -47,6 +51,21 @@ def mismatch(facts, knobs):
             return "the batch-invariant lookahead placement runs the CTA pair"
         if knobs.kv_chunk_split or (knobs.split_kv or 1) != 1:
             return "the batch-invariant lookahead placement runs the fused fold (no KV split)"
+    return None
+
+
+def _small_page_mismatch(facts):
+    """Pages of 1 / 2 / 4 keys come by TMA gather4 over the pool's head rows: the instruction must exist, and every pool
+    stride must be a whole number of contiguous head rows."""
+    from cudnn.frost.tile_dsl.requirements import tma_gather4_requirement_error
+
+    why = tma_gather4_requirement_error(facts.device_cc)
+    if why is not None:
+        return why
+    for name, t, d in (("K", facts.k_t, facts.d_qk), ("V", facts.v_t, facts.d_v)):
+        st = tuple(t.get_stride()) if t is not None else ()
+        if len(st) != 4 or st[3] != 1 or any(x % d for x in st[:3]):
+            return f"pages of {facts.page_size} keys need the {name} pool's strides to be multiples of its head dim with a contiguous head row; got {st}"
     return None
 
 

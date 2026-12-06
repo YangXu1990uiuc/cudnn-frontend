@@ -70,7 +70,16 @@ from cudnn.frost.tile_dsl import fp_rn
 from cudnn.sdpa.fwd.kernels.sm100 import bi_arith
 from cudnn.frost.tile_dsl.regtile import RegTile, vec_concat
 from cudnn.frost.tile_dsl.mma import mma_ss, mma_ts_step
-from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_store_tile, tma_store_commit, tma_store_wait, tma_tensormap_acquire
+from cudnn.frost.tile_dsl.tma import (
+    TMA_L2_EVICT_LAST,
+    opaque_i64,
+    tma_gather4,
+    tma_load_tile,
+    tma_store_tile,
+    tma_store_commit,
+    tma_store_wait,
+    tma_tensormap_acquire,
+)
 from cudnn.frost.tile_dsl.handles import MmaDesc, SmemTile, GmemTileTma, tma_slice_runtime_desc
 from cudnn.frost.tile_dsl.tmem import tmem_alloc, tmem_dealloc
 from cudnn.frost.tile_dsl.bias import additive_row_offset, additive_vec_fma_chunk, additive_vec_granules
@@ -233,6 +242,9 @@ K_BOX_ROWS = min(PAGE_SIZE, _K_TILE_ROWS) if PAGED_KV else _K_TILE_ROWS
 V_BOX_ROWS = min(PAGE_SIZE, CFG.TILE_N) if PAGED_KV else CFG.TILE_N
 K_BOXES = _K_TILE_ROWS // K_BOX_ROWS
 V_BOXES = CFG.TILE_N // V_BOX_ROWS
+# Pages of 1 / 2 / 4 keys (batch-invariant): a page is below one 8-row swizzle atom, so K / V rows come by 2-CTA TMA gather4,
+# four keys per issue, from a 2-D map over the pool's head rows (row (page*s_page + r*s_row + h*s_head) / d).
+GATHER4 = PAGED_KV and PAGE_SIZE in (1, 2, 4)
 
 
 @dataclass(frozen=True)
@@ -366,6 +378,9 @@ def _kernel(
     kv_mask_tensor: Optional[cute.Tensor] = None,
     inv_scale_softmax: Optional[cutlass.Float32] = None,
     bias_tensor: Optional[cute.Tensor] = None,
+    # GATHER4: the K / V page pools (their strides give each key's head row); None otherwise.
+    k_pool: Optional[cute.Tensor] = None,
+    v_pool: Optional[cute.Tensor] = None,
 ) -> None:
     warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     tidx, _, _ = cute.arch.thread_idx()
@@ -677,6 +692,8 @@ def _kernel(
             tma_gate_desc=tma_gate_desc,
             sGate=sGate,
             bi_v_bars=bi_v_bars,
+            k_pool=k_pool,
+            v_pool=v_pool,
         )
 
     elif warp_idx == CFG.TMASTG_WARP_ID:
@@ -746,9 +763,13 @@ def _paged_load_tile(
 ):
     """One paged K or V tile as ``n_boxes`` row boxes through the block table
     (same contract as prefill_d128_f16_sm100._paged_load_tile: boxes past the
-    batch's live pages take page -1 = TMA-OOB zeros, bytes still credited)."""
+    batch's live pages take page -1 = TMA-OOB zeros, bytes still credited).
+    Under GATHER4 ``tma`` is ``(map, s_page, s_row, s_head)`` in head rows and the tile comes by gather4 quads, same bytes."""
     bt = cutlass.make_array_view(block_table_tensor)
     last_live = cute.math.max(n_pages_b - cutlass.Int32(1), cutlass.Int32(0))
+    if cutlass.const_expr(GATHER4):
+        _gather4_tile(smem_tile, tma, bt, batch_idx, kv_head_idx, n_pages_b, last_live, kv_tile, row_off, d_coord, mbar, box_rows * n_boxes, cta_group)
+        return
     for j in cutlass.range_constexpr(n_boxes):
         g = kv_tile * cutlass.Int32(CFG.TILE_N) + row_off + cutlass.Int32(j * box_rows)
         slot = g // cutlass.Int32(PAGE_SIZE)
@@ -763,6 +784,64 @@ def _paged_load_tile(
             cta_group=cta_group,
             mcast_mask=tma_mcast_mask,
         )
+
+
+@cute.jit
+def _head_row_strides(pool):
+    """A pool's (page, row, head) strides in head rows of ``d`` elements (the host checks they divide)."""
+    d = cutlass.Int64(pool.shape[3])
+    return (
+        cutlass.Int32(cutlass.Int64(pool.stride[0]) // d),
+        cutlass.Int32(cutlass.Int64(pool.stride[1]) // d),
+        cutlass.Int32(cutlass.Int64(pool.stride[2]) // d),
+    )
+
+
+@cute.jit
+def _gather4_tile(
+    smem_tile,
+    g4,
+    bt,
+    batch_idx,
+    kv_head_idx,
+    n_pages_b,
+    last_live,
+    kv_tile,
+    row_off,
+    d_coord,
+    mbar,
+    rows: cutlass.Constexpr[int],
+    cta_group: cutlass.Constexpr[int],
+):
+    """``rows`` keys of one K / V tile, four per gather4 issue and one issue per 64-column subtile. A quad lands at a 512 B offset
+    of its 1024 B-aligned subtile, so the swizzle matches the tiled load's. Keys past the live pages take row -1 (zeros, bytes
+    still credited), so the tile's expect_tx is the tiled load's."""
+    desc, s_page, s_row, s_head = g4
+    hint = opaque_i64(TMA_L2_EVICT_LAST)
+    granu = smem_tile.tma_granu_elems
+    head_rows = kv_head_idx * s_head
+    for qd in cutlass.range_constexpr(rows // 4):
+        r = []
+        for k in cutlass.range_constexpr(4):
+            g = kv_tile * cutlass.Int32(CFG.TILE_N) + row_off + cutlass.Int32(qd * 4 + k)
+            slot = g // cutlass.Int32(PAGE_SIZE)
+            page = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
+            row = page * s_page + (g % cutlass.Int32(PAGE_SIZE)) * s_row + head_rows
+            r.append(cutlass.Int32(arith.select((slot < n_pages_b).ir_value(), row.ir_value(), cutlass.Int32(-1).ir_value())))
+        for i in cutlass.range_constexpr(smem_tile.tma_loads_per_tile):
+            if nvvm.elect_sync():
+                tma_gather4(
+                    desc,
+                    smem_tile.base.subview(i * smem_tile.tma_subtile_stride_elems + qd * 4 * granu),
+                    mbar,
+                    d_coord + cutlass.Int32(i * granu),
+                    r[0],
+                    r[1],
+                    r[2],
+                    r[3],
+                    cta_group=cta_group,
+                    l2_hint=hint,
+                )
 
 
 @cute.jit
@@ -872,6 +951,8 @@ def _tmaldg_warp_group(
     sGate=None,
     thd_origins=None,
     bi_v_bars=None,
+    k_pool=None,
+    v_pool=None,
 ):
     q_o_alias_phase = cutlass.Int32(0)
     if cutlass.const_expr(BI_ZERO_V_TAIL):
@@ -914,6 +995,9 @@ def _tmaldg_warp_group(
         tma_tensormap_acquire(_v_rt_ptr)
         tma_k = lambda *coords: tma_slice_runtime_desc(_k_rt_ptr, *coords)  # noqa: E731
         tma_v = lambda *coords: tma_slice_runtime_desc(_v_rt_ptr, *coords)  # noqa: E731
+    elif cutlass.const_expr(GATHER4):
+        tma_k = (tma_k_desc.get_ptr(),) + _head_row_strides(k_pool)
+        tma_v = (tma_v_desc.get_ptr(),) + _head_row_strides(v_pool)
     elif cutlass.const_expr(PAGED_KV and paged_hnd):
         # HND page pools: descriptor dims are (D, row, H_kv, page); every load
         # site keeps the (d, head, row, page) vocabulary, the swap lives here.
@@ -2917,9 +3001,29 @@ def _host_chain(
             l2_promotion=tmap.TensorMapL2Promotion.l2_128b,
         )
 
+    def _gather4_desc(pool: cute.Tensor):
+        # GATHER4: the pool as 2-D rows of one head's d elements; a row past the pool's span reads as zeros.
+        d = cutlass.Int64(pool.shape[3])
+        span = cutlass.Int64(1)
+        for i in cutlass.range_constexpr(3):
+            span = span + (cutlass.Int64(pool.shape[i]) - cutlass.Int64(1)) * (cutlass.Int64(pool.stride[i]) // d)
+        return tmap.create_tensor_map_tiled(
+            global_address=pool.iterator.toint(),
+            dtype=pool.element_type,
+            global_dims=(pool.shape[3], span),
+            global_strides=(d * pool.element_type.width // 128,),
+            box_dims=(TMA_QK_GRANU_ELEMS, 1),
+            swizzle=tmap.TensorMapSwizzle.s128b,
+            l2_promotion=tmap.TensorMapL2Promotion.l2_128b,
+        )
+
     tma_q_desc = _create_tma_desc(q_tensor, qk_box_q, _tma_swz(CFG.Q_SWZ_BYTES))
-    tma_k_desc = _create_tma_desc(k_tensor, qk_box_k, _tma_swz(CFG.K_SWZ_BYTES), kv_stride_order)
-    tma_v_desc = _create_tma_desc(v_tensor, vo_box_v, _tma_swz(CFG.V_SWZ_BYTES), kv_stride_order)
+    if cutlass.const_expr(GATHER4):
+        tma_k_desc = _gather4_desc(k_tensor)
+        tma_v_desc = _gather4_desc(v_tensor)
+    else:
+        tma_k_desc = _create_tma_desc(k_tensor, qk_box_k, _tma_swz(CFG.K_SWZ_BYTES), kv_stride_order)
+        tma_v_desc = _create_tma_desc(v_tensor, vo_box_v, _tma_swz(CFG.V_SWZ_BYTES), kv_stride_order)
     _o_box = list(vo_box_o)
     if _FP32_PARTIALS:
         # fp32 is 4 bytes; scale the box by the O element's own width so
@@ -3036,6 +3140,8 @@ def _host_chain(
         kv_mask_tensor=sdpa_kv_mask_tensor(kv_mask_ptr, problem_size, kv_mask_batch_stride),
         inv_scale_softmax=inv_scale_softmax if cutlass.const_expr(_MASKED_ARM) else None,
         bias_tensor=sdpa_bias_tensor(bias_ptr, problem_size, bias_strides, bias_extents),
+        k_pool=k_tensor if cutlass.const_expr(GATHER4) else None,
+        v_pool=v_tensor if cutlass.const_expr(GATHER4) else None,
     ).launch(
         grid=grid_shape,
         block=[CFG.THREADS_PER_CTA, 1, 1],

@@ -3822,6 +3822,8 @@ def _sm100_d256_specs():
         bias=False,  # the class's fold carries neither the bias nor the per-key kv_mask
         kv_mask=False,
         batch_invariant=True,
+        # The TMA-LDG warp gathers pages below one TMA box with 2-CTA gather4 (_sm100_bi_lookahead_owner.mismatch).
+        small_pages=frozenset({1, 2, 4}),
     )
     return (
         EngineSpec(
