@@ -42,7 +42,7 @@ def widen_stage(sLand: cute.Tensor, sA: cute.Tensor, src_stage, dst_stage, rows:
 def widen_loop(
     k_tile_cnt: cutlass.Int32,
     tile_sched,
-    ab_observer,
+    land_consumer,
     a_producer,
     sLand: cute.Tensor,
     sA: cute.Tensor,
@@ -52,17 +52,18 @@ def widen_loop(
     tid,
     chunks=1,
 ):
-    """``ab_observer`` waits on the TMA ring's full barriers without releasing them (the MMA warp releases the stage after it
-    has consumed the widened copy, so the landing stage is not refilled while it is read). ``chunks``: the in-CTA chunk fold's
-    count (1 otherwise)."""
+    """``land_consumer``: the landing ring, released once its stage is widened (the stores have consumed the loads). ``chunks``:
+    the in-CTA chunk fold's count (1 otherwise)."""
     work_tile = tile_sched.initial_work_tile_info()
     while work_tile.is_valid_tile:
         for _ in cutlass.range(0, chunks * k_tile_cnt, 1, unroll=1):
-            landed = ab_observer.wait_and_advance()
+            landed = land_consumer.wait_and_advance()
             handle = a_producer.acquire_and_advance()
             widen_stage(sLand, sA, landed.index, handle.index, rows, a_rows, bk, tid)
             cute.arch.fence_view_async_shared()  # the generic-proxy stores, visible to the MMA's async proxy
             handle.commit()
+            cute.arch.sync_warp()  # every lane's loads of the stage are done before lane 0 frees it
+            landed.release()
         tile_sched.advance_to_next_work()
         work_tile = tile_sched.get_current_work()
     a_producer.tail()

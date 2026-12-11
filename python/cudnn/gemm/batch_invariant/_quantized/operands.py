@@ -73,6 +73,9 @@ THREADS = 32 * (len(EPILOGUE_WARPS) + 2)
 #: FP32 stage. One thread per 8 elements of a 32-row slab of the stage.
 CONVERT_WARPS = (6, 7, 8, 9)
 THREADS_WIDENED = THREADS + 32 * len(CONVERT_WARPS)
+#: Stages of the BF16 landing ring: its own TMA pipeline, released by the converter warps once a stage is widened, so the
+#: activation's load latency does not wait on the MMA and the weight/FP32 ring keeps its depth.
+LANDING_STAGES = 4
 BAR_EPILOGUE = 1  # named barrier ids
 BAR_TMEM_ALLOC = 2
 
@@ -228,7 +231,9 @@ class TmaSetup:
         )
         self.atom_b, self.tensor_b = cute.nvgpu.make_tiled_tma_atom_B(b_op, b, b_one, st.mma_tiler, st.tiled_mma, st.cluster_layout_vmnk.shape)
         a_dtype = a.element_type if a_landing is not None else st.a_dtype  # the landing stage holds the activation as loaded
-        self.tx_bytes = (cute.size_in_bytes(a_dtype, a_one) + cute.size_in_bytes(st.b_dtype, b_one)) * st.atom_thr_size
+        self.a_tx_bytes = cute.size_in_bytes(a_dtype, a_one) * st.atom_thr_size
+        self.b_tx_bytes = cute.size_in_bytes(st.b_dtype, b_one) * st.atom_thr_size
+        self.tx_bytes = self.a_tx_bytes + self.b_tx_bytes
         self.atom_c = self.tensor_c = None
         if c is not None:
             epi_smem = cute.select(st.c_smem_layout_staged, mode=[0, 1])
