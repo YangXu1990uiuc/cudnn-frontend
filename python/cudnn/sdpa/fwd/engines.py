@@ -5695,23 +5695,15 @@ def _thd_offsets_are_cu_seq_lens(facts):
     return True
 
 
-def _thd_offsets_unread(engine_name, facts, api):
-    """Legs measured to mis-address a padded THD layout: they address sequences at the length prefixes and never read the
-    offsets the graph binds. Offsets that are the cu_seq_len tensors themselves cannot be padded and stay served. Other
-    legs outside the origin-aware set are not audited yet (support/sm100.md)."""
-    if not facts.thd or getattr(api, "thd_decode_leg", False):
+def _thd_offsets_unread(facts, api, samples_offsets):
+    """A THD graph whose bound offsets may be padded (they are not the cu_seq_len tensors themselves) on a leg they never
+    reach: no per-port origins, no sampled offsets (``samples_offsets``), not the decode leg. Such a leg addresses each
+    sequence at the length prefixes and would mis-address a padded layout."""
+    if not facts.thd or samples_offsets or getattr(api, "thd_decode_leg", False) or getattr(api, "_thd_origin_specs", None) is not None:
         return False
     from .thd_origins import graph_origin_specs
 
-    if all(origin is None for origin in graph_origin_specs(facts)) or _thd_offsets_are_cu_seq_lens(facts):
-        return False
-    dims = (facts.d_qk, facts.d_v)
-    if facts.has_paged_kv:
-        return (engine_name, dims) in (("sdpa_fwd_sm100_d192_multi_q", (192, 128)), ("sdpa_fwd_sm100_d512_role_split", (512, 512)))
-    if engine_name == "sdpa_fwd_sm100_d128_multi_q":
-        # The PACK_GQA and packed-split D64 bodies read the per-port origins the lowering bound.
-        return dims == (64, 64) and getattr(api, "_thd_origin_specs", None) is None
-    return engine_name == "sdpa_fwd_sm100_d256_lookahead" and dims == (192, 192)
+    return not (all(origin is None for origin in graph_origin_specs(facts)) or _thd_offsets_are_cu_seq_lens(facts))
 
 
 def device_split_domain(capabilities, facts) -> bool:
@@ -6112,7 +6104,7 @@ def lower_dsl_prefill(
     ):
         # Packing over page pools addresses Q/O/Stats only through the physical origins; never fall back to prefix(lengths).
         raise NotImplementedError("packed THD over page pools on SM107 lowers only with physical Q/O/Stats origins")
-    elif _thd_offsets_unread(spec.name, facts, api):
+    elif _thd_offsets_unread(facts, api, "sample_ragged_q" in _ctor_params):
         raise NotImplementedError(f"{spec.name}: this leg does not read the THD ragged offsets bound by the graph (padded layouts would be mis-addressed)")
     if facts.shape_overrides:
         reason = _prepared_decline_reason(spec.capabilities, facts, getattr(api, "split_kv", 1))
