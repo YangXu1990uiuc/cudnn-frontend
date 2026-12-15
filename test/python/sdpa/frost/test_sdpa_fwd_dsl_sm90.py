@@ -886,6 +886,7 @@ _LENGTH_CASES = [
     pytest.param((192, 128), {}, (500, 700), False, id="d192x128"),
     pytest.param(128, dict(is_causal=True, sched_policy=SCHED_NATURAL), (500, 700), True, id="d128-causal_one_tile"),
     pytest.param(128, dict(is_causal=True, sched_policy=SCHED_LPT_L2), (500, 700), True, id="d128-causal_one_tile-lpt_l2"),
+    pytest.param(128, dict(is_causal=True), (512, 768), False, id="d128-causal_whole_tiles"),
     pytest.param(128, {}, (500, 700), False, id="d128-persistent"),
 ]
 
@@ -894,7 +895,7 @@ _LENGTH_CASES = [
 @torch_fork_set_rng(seed=0)
 def test_sm90_sequence_lengths_share_one_compiled_artifact(monkeypatch, tmp_path, d, declared, lengths, shared):
     """A dense plan reads S_q and S_kv at launch, so two lengths build one artifact. D64 causal plans of whole-tile
-    lengths, D192x128 non-causal plans and D128 persistent plans keep S in the key. Every length matches the reference.
+    lengths, D192x128 non-causal plans, D128 persistent plans and D128 causal plans of whole-tile lengths keep S in the key. Every length matches the reference.
     A shared plan's second length loads from a private on-disk cache with compiles refused."""
     from cudnn.frost import compiled_cache
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90

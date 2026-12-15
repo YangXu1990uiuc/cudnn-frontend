@@ -658,9 +658,12 @@ class SM90FusedMultiHeadAttentionForward:
         # Every launched Q row is real only when the declared Q length is whole tiles;
         # online_softmax's row-validity test and the partial-tile walk fold away.
         self.q_rows_full = self.s_q % self.Q_TILE == 0 and not (self.dense_q_lengths or self.thd_varlen)
-        # Dense unpaged one-tile-per-CTA launches read S_q and S_kv from the views (__call__). A persistent record keeps
-        # S static: its decode and loop bounds fold against a constant S (and a paired walk is planned from S).
-        self.runtime_s = not self.thd_varlen and self.page_size == 0 and not self.persistent
+        # Dense unpaged one-tile-per-CTA launches read S_q and S_kv from the views (__call__). A persistent record and a
+        # causal plan of whole-tile lengths keep S static: their loop bounds and masks fold against a constant S (and a
+        # paired walk is planned from S).
+        whole_tiles = self.s_q % self.Q_TILE == 0 and self.s_kv % self.KV_TILE == 0
+        causal_whole_tiles = self.mask_flags & MASK_CAUSAL and whole_tiles
+        self.runtime_s = not self.thd_varlen and self.page_size == 0 and not self.persistent and not causal_whole_tiles
         self.square = self.s_q == self.s_kv
         # A runtime S cannot fold the facts a constant S would, so the key states them: a live row r of a square causal
         # plan sees columns <= r < S_kv, and S_kv a whole number of KV tiles has no column past the tail; either way the
