@@ -883,6 +883,8 @@ _LENGTH_CASES = [
     pytest.param(256, dict(is_causal=True, tile_m=64, tile_n=64), (500, 700), True, id="d256-three_wg-causal"),
     pytest.param((192, 128), dict(is_causal=True), (500, 700), True, id="d192x128-causal"),
     pytest.param((192, 128), {}, (500, 700), False, id="d192x128"),
+    pytest.param(128, {}, (500, 700), True, id="d128"),
+    pytest.param(128, dict(sched_policy=SCHED_LPT_L2), (500, 700), True, id="d128-lpt_l2"),
 ]
 
 
