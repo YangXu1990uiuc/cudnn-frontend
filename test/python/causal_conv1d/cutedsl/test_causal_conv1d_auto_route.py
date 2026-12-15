@@ -210,6 +210,22 @@ def test_dense_se_backward_realigns_an_offset_gradient(monkeypatch, dtype):
         torch.testing.assert_close(offset.float(), aligned.float(), atol=1e-2, rtol=1e-2)
 
 
+def test_dense_se_declines_training_whose_backward_grid_overflows(monkeypatch):
+    from cudnn.ops import causal_conv1d
+
+    dense = importlib.import_module("cudnn.causal_conv1d_se.dense")
+    monkeypatch.setattr(dense, "_launch", _refuse_launch)
+    # 2**21 tokens: on SM100 the forward token tiles fit grid.y, the backward's 32-token tiles need 65536.
+    channels, tokens = 16, 2**21
+    x = torch.empty((1, tokens, channels), device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    weight = torch.empty((channels, 4), device="cuda", dtype=torch.bfloat16)
+    if not _se_dense_qualified(x, weight):
+        pytest.skip("dense SE is not qualified on this GPU")
+
+    with pytest.raises(NotImplementedError, match="grid"):
+        causal_conv1d(x.detach().requires_grad_(), weight.detach().requires_grad_(), None, "silu", backend="se")
+
+
 def _dense_reference_gradients(x, weight, bias, dy):
     reference = [t.detach().double().requires_grad_() for t in (x, weight, bias)]
     width = weight.shape[1]

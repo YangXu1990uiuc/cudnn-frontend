@@ -197,11 +197,14 @@ def _tuned(x, weight, bias, activation):
 def _tuned_dense(x, weight, bias):
     if x.shape[0] <= 0 or x.shape[2] <= 0:
         raise ValueError("dense SE causal_conv1d requires positive batch and token counts; use packed offsets for empty inputs")
-    # The K4 forward schedules put batch in grid.z and token tiles in grid.y.
-    # Reject unsupported launch geometry before compiling.
+    # The K4 forward and backward schedules put batch in grid.z and token tiles in grid.y.
+    # Reject unsupported launch geometry before compiling; a differentiable call also needs
+    # the backward's smaller token tile to fit.
     elements = x.shape[0] * x.shape[1] * x.shape[2]
-    forward_tile = _forward_token_tile(elements, torch.cuda.get_device_capability(x.device))
-    if x.shape[0] > 65535 or (x.shape[2] + forward_tile - 1) // forward_tile > 65535 or x.shape[1] > 2**31 - 1024:
+    token_tile = _forward_token_tile(elements, torch.cuda.get_device_capability(x.device))
+    if torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in (x, weight, bias)):
+        token_tile = min(token_tile, backward_rows(True))
+    if x.shape[0] > 65535 or (x.shape[2] + token_tile - 1) // token_tile > 65535 or x.shape[1] > 2**31 - 1024:
         raise NotImplementedError("dense SE causal_conv1d exceeds its CUDA grid limits; use packed offsets")
     if weight.device != x.device or (bias is not None and bias.device != x.device):
         raise ValueError("dense SE weight and bias must be on the input device")
