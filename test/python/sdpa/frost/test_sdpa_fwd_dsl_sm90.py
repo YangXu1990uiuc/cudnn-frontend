@@ -14,6 +14,7 @@ row's envelope floors, the options its adapter declines, the adapter's flavor pi
 templates, THD arm and wrapper.
 """
 
+import contextlib
 import math
 
 import pytest
@@ -883,29 +884,39 @@ _LENGTH_CASES = [
     pytest.param(256, dict(is_causal=True, tile_m=64, tile_n=64), (500, 700), True, id="d256-three_wg-causal"),
     pytest.param((192, 128), dict(is_causal=True), (500, 700), True, id="d192x128-causal"),
     pytest.param((192, 128), {}, (500, 700), False, id="d192x128"),
-    pytest.param(128, {}, (500, 700), True, id="d128"),
-    pytest.param(128, dict(sched_policy=SCHED_LPT_L2), (500, 700), True, id="d128-lpt_l2"),
+    pytest.param(128, dict(is_causal=True, sched_policy=SCHED_NATURAL), (500, 700), True, id="d128-causal_one_tile"),
+    pytest.param(128, dict(is_causal=True, sched_policy=SCHED_LPT_L2), (500, 700), True, id="d128-causal_one_tile-lpt_l2"),
+    pytest.param(128, {}, (500, 700), False, id="d128-persistent"),
 ]
 
 
 @pytest.mark.parametrize("d, declared, lengths, shared", _LENGTH_CASES)
 @torch_fork_set_rng(seed=0)
-def test_sm90_sequence_lengths_share_one_compiled_artifact(monkeypatch, d, declared, lengths, shared):
+def test_sm90_sequence_lengths_share_one_compiled_artifact(monkeypatch, tmp_path, d, declared, lengths, shared):
     """A dense plan reads S_q and S_kv at launch, so two lengths build one artifact. D64 causal plans of whole-tile
-    lengths and D192x128 non-causal plans keep S in the key. Every length matches the reference."""
+    lengths, D192x128 non-causal plans and D128 persistent plans keep S in the key. Every length matches the reference.
+    A shared plan's second length loads from a private on-disk cache with compiles refused."""
+    from cudnn.frost import compiled_cache
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
     from cudnn.sdpa.fwd.kernels.sm90 import prepared_host
 
+    monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE", str(tmp_path))
+    monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "0")
+    compiled_cache.clear_memo()
     keys = []
     compile_cached = prepared_host.compile_cached
     monkeypatch.setattr(prepared_host, "compile_cached", lambda *a, **k: keys.append(k["cache_key"]) or compile_cached(*a, **k))
     d_qk, d_v = (d, d) if isinstance(d, int) else d
-    for s in lengths:
+    for i, s in enumerate(lengths):
         q, k, v, o = (_bhsd(1, 2, s, dim, torch.bfloat16) for dim in (d_qk, d_qk, d_v, d_v))
         o.fill_(float("nan"))
         api = SdpaFwdDslSm90(q, k, v, o, scale_softmax=d_qk**-0.5, **declared)
         assert api.check_support()
-        api.compile()
+        hits = compiled_cache.stats()["hits"]
+        with compiled_cache.refuse_compiles() if shared and i else contextlib.nullcontext():
+            api.compile()
+        if shared and i:
+            assert compiled_cache.stats()["hits"] > hits
         api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o)
         torch.cuda.synchronize()
         expected = torch.nn.functional.scaled_dot_product_attention(
