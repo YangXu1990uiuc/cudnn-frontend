@@ -16,14 +16,19 @@ _VEC = 4
 
 
 @cute.jit
-def reduce_partials(chunks: cutlass.Constexpr, partials, out, scale_a, scale_b, bias, stream):
+def reduce_partials(chunks: cutlass.Constexpr, partials, out, scale_a, scale_b, bias, stream, pdl: cutlass.Constexpr = False):
     m, n, _ = out.shape
     rows = cutlass.min(m, Int32(65535))
-    _fold(chunks, partials, out, scale_a, scale_b, bias, rows).launch(grid=((n - 1) // (_THREADS * _VEC) + 1, rows, 1), block=(_THREADS, 1, 1), stream=stream)
+    _fold(chunks, partials, out, scale_a, scale_b, bias, rows, pdl).launch(
+        grid=((n - 1) // (_THREADS * _VEC) + 1, rows, 1), block=(_THREADS, 1, 1), stream=stream, use_pdl=pdl
+    )
 
 
 @cute.kernel
-def _fold(chunks: cutlass.Constexpr, partials, out, scale_a, scale_b, bias, rows: Int32):
+def _fold(chunks: cutlass.Constexpr, partials, out, scale_a, scale_b, bias, rows: Int32, pdl: cutlass.Constexpr = False):
+    if cutlass.const_expr(pdl):
+        cute.arch.griddepcontrol_wait()  # the partials are complete and visible
+        cute.arch.griddepcontrol_launch_dependents()
     bx, by, _ = cute.arch.block_idx()
     col0 = (bx * _THREADS + cute.arch.thread_idx()[0]) * _VEC
     m, n, _ = out.shape

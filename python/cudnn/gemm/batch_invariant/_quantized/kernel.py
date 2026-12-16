@@ -88,6 +88,7 @@ class BlockGemm:
         widen_a: bool = False,
         b_prefetch_tiles: int = 0,
         widen_tmem: bool = False,
+        early_release: bool = False,
     ):
         """``a_box_rows``: load only the first ``a_box_rows`` rows of each A tile (a multiple of 8 below ``tile_m``; 1-CTA, no
         M cluster, one M tile). The unloaded smem rows feed only output rows past M, which the store clips, so the kept rows'
@@ -104,6 +105,7 @@ class BlockGemm:
         self.enable_pdl = enable_pdl
         assert not b_prefetch_tiles or enable_pdl, "the early release needs the PDL wait"
         self.b_prefetch_tiles = b_prefetch_tiles
+        self.early_release = early_release or b_prefetch_tiles > 0  # release the dependents at entry (they still wait for completion)
         self.a_box_rows = a_box_rows
         if a_box_rows:
             assert a_box_rows % 8 == 0 and a_box_rows < knobs.tile_m, (a_box_rows, knobs)
@@ -271,7 +273,7 @@ class BlockGemm:
         cc = st.cta_chunks  # the in-CTA chunk fold (static); its count is the operands' batch extent
         chunk_count = n_chunks if cc else 1
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
-        if cutlass.const_expr(self.b_prefetch_tiles > 0):
+        if cutlass.const_expr(self.early_release):
             # the dependents launch now, so their setup overlaps this grid; they still wait for its completion
             cute.arch.griddepcontrol_launch_dependents()
         if warp_idx == TMA_WARP:
@@ -681,7 +683,7 @@ class BlockGemm:
                 )
 
         cute.arch.sync_threads()
-        if cutlass.const_expr(self.enable_pdl and self.b_prefetch_tiles == 0):
+        if cutlass.const_expr(self.enable_pdl and not self.early_release):
             cute.arch.griddepcontrol_launch_dependents()
         tmem.relinquish_alloc_permit()
         tmem.free(tmem.retrieve_ptr(ACC_DTYPE))

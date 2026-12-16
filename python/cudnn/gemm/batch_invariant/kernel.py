@@ -14,6 +14,7 @@ against an FP32 activation, or a BF16 one widened exactly: by converter warps in
 workspace first (``_schedule.widen_in_kernel`` places it; both give the same bits). FP32 accumulate, the
 same fixed K chunking and fold order as the other classes, FP32 or BF16 output."""
 
+import os
 from dataclasses import dataclass
 
 import cuda.bindings.driver as cuda
@@ -40,6 +41,11 @@ def _a_box_rows(m, knobs, widen_in_kernel=False):
     rows = max(8, 1 << (m - 1).bit_length())
     single = not knobs.use_2cta_instrs and knobs.cluster_shape_mn[0] == 1 and (knobs.cluster_k == 1 or widen_in_kernel)
     return rows if single and rows < knobs.tile_m else 0
+
+
+#: PROBE (remove before PR): BIGEMM_DEC_EXP=pdlfold,early,bpf
+def _exp():
+    return frozenset(v for v in os.environ.get("BIGEMM_DEC_EXP", "").split(",") if v)
 
 
 _CAST_THREADS = 128
@@ -78,7 +84,8 @@ def _widen(a, out, stream, pdl: cutlass.Constexpr):
 
 
 class _Gemm:
-    def __init__(self, b_major, chunks, biased, knobs, out_fmt, pdl, a_box_rows=0, in_fmt="bf16", widen="", b_prefetch_tiles=0):
+    def __init__(self, b_major, chunks, biased, knobs, out_fmt, pdl, a_box_rows=0, in_fmt="bf16", widen="", b_prefetch_tiles=0, exp=frozenset()):
+        self.exp = exp
         self.in_fmt = in_fmt
         self.in_dt = TFloat32 if in_fmt == "tf32" else BFloat16
         self.a_widen = widen == "prepass"  # tf32 with a BF16 activation: widen it into the workspace first
@@ -100,6 +107,7 @@ class _Gemm:
             widen_a=widen in ("kernel", "tmem"),
             b_prefetch_tiles=b_prefetch_tiles,
             widen_tmem=widen == "tmem",
+            early_release=pdl and "early" in exp and self.workspace_split,
         )
 
     @cute.jit
@@ -164,7 +172,7 @@ class _Gemm:
                 cute.make_layout((m, n, chunks), stride=(n_stride, 1, Int64(m) * n_stride)),
             )
             self.body(a, b, partials, resident, stream)
-            reduce_partials(chunks, partials, out, None, None, bias, stream)
+            reduce_partials(chunks, partials, out, None, None, bias, stream, self.pdl and "pdlfold" in self.exp)
         else:
             self.body._launch(a, b, out, resident, stream, None, None, bias)
 
@@ -196,9 +204,12 @@ def build(m, n, k, lda, b_major, bias, device, out_fmt="bf16", in_fmt="bf16", a_
     # the TMEM widen stores every one of the CTA's 128 lanes: its landing box is the full tile
     a_rows = 0 if widen == "tmem" else _a_box_rows(m, knobs, widen == "kernel")
     b_prefetch = cfg.b_prefetch_tiles if pdl else 0
+    exp = _exp() if in_fmt == "tf32" and a_widen else frozenset()
+    if "bpf" in exp and pdl and widen not in ("kernel", "tmem") and not (chunks > 1 and not knobs.cta_chunks and knobs.cluster_k == 1 and "early" not in exp):
+        b_prefetch = 4
     with device_context(device):
         launch = compile_cached(
-            _Gemm(b_major, chunks, bias, knobs, out_fmt, pdl, a_rows, in_fmt, widen, b_prefetch),
+            _Gemm(b_major, chunks, bias, knobs, out_fmt, pdl, a_rows, in_fmt, widen, b_prefetch, exp),
             *([Int64(0)] * 5),
             Int32(0),
             Int32(0),
@@ -211,7 +222,8 @@ def build(m, n, k, lda, b_major, bias, device, out_fmt="bf16", in_fmt="bf16", a_
             + (f"_widen{widen}" if widen else "")
             + ("_pdl" if pdl else "")
             + (f"_a{a_rows}" if a_rows else "")
-            + (f"_bpf{b_prefetch}" if b_prefetch else ""),
+            + (f"_bpf{b_prefetch}" if b_prefetch else "")
+            + ("_x" + "_".join(sorted(exp)) if exp else ""),
             symbol=f"batch_invariant_gemm_{in_fmt}",
             options="--enable-tvm-ffi",
         )
