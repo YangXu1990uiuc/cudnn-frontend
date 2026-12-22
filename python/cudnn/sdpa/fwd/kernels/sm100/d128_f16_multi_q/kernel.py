@@ -570,8 +570,32 @@ if BI and (
 # fp16/bf16 pack 2 probs per FP32 cell → P width = TILE_N/2 ≤ 64 cols → P
 # sits at slot offset 64.  TF32 is 1:1 → P width = TILE_N, so P aliases the
 # FULL slot (offset 0 / 128).  Mirrors C++ S_bmm2_0 = S_acc_cols - S_bmm2_cols.
-_P0_OFF = 0 if IS_TF32 else 64
-_P1_OFF = 128 if IS_TF32 else 192
+# Cross-aliased P (_XP): P0 sits in S1's tail and P1 in S0's, so BMM1 for S_s(i+1) needs only S_s(i) read (softmax load + the
+# correction's alpha read, mb_s_free) instead of BMM2_s(i) issued, and the next S is computed while the softmax still runs this tile's
+# exps.  A warp group stores P only after the other group has loaded the S that P overwrites (named barriers _NB_XP_P0 / _NB_XP_P1);
+# the MMA issues BMM1_0(i), BMM2_0(i-1), BMM1_1(i), BMM2_1(i-1).
+_XP = bool(
+    PARAMS.d_flavor == 128
+    and not IS_TF32
+    and not BI
+    and not MIXED_FP8_KV
+    and not PAGED_KV
+    and not CFG.BIAS_MODE
+    and not CFG.KV_MASK_FORM
+    and SPLIT_KV == 1
+    and CFG.TILE_K != 32
+    and CFG.TILE_N == 128
+    and CFG.S_SLOTS == 1
+    and CFG.TILES_Q == 2
+    and CFG.Q_IN_TMEM == 0
+    and CFG.N_BMM2_CHUNKS == 2
+)
+# Per tile, WG0 arrives on _NB_XP_P1 once per kv tile plus once at tile end and WG1 syncs on it once before its kv loop plus once per
+# kv tile, so P1(i) waits for S0(i+1) loaded (or the tile end).  _NB_XP_P0 is one arrive / sync per kv tile.
+_NB_XP_P0 = 14
+_NB_XP_P1 = 15
+_P0_OFF = 0 if IS_TF32 else (192 if _XP else 64)
+_P1_OFF = 128 if IS_TF32 else (64 if _XP else 192)
 
 # TWO TMEM maps, ONE set of body sites.  The d128 flavor and the plain d64 flavor at the classic geometry (TILE_N 128, one S slot per
 # sub-tile, two sub-tiles, Q in SMEM) keep the HARD-CODED map below (S 0 / 128, P in each slot's tail, O 256 / 384, STATS in the HEAD of
@@ -946,6 +970,18 @@ def _kernel(
         if MIXED_FP8_KV
         else None
     )
+    # _XP: the correction's alpha read of S slot s releases that slot to the next BMM1 (both CTAs arrive on the leader).
+    mb_s_free = (
+        MBarrier(
+            cutlass.Array(cutlass.Int64, CFG.TILES_Q, alignment=16, space=cutlass.AddressSpace.smem),
+            stages=CFG.TILES_Q,
+            init_count=CFG.CORR_LANES * CFG.CTA_MMA,
+            producer=Producer.LEADER,
+            scope=Scope.LEADER,
+        )
+        if _XP
+        else None
+    )
     if cutlass.const_expr(MIXED_FP8_KV):
         # Each load-warp lane publishes its converted stores; both CTAs target
         # the leader under CGA2. MMA consumes only after all 32/64 arrivals.
@@ -987,6 +1023,8 @@ def _kernel(
                 bars.mb_stat_full[qs].init()
                 bars.mb_stat_empty[qs].init()
                 bars.mb_stats_read[qs].init()
+                if cutlass.const_expr(_XP):
+                    mb_s_free[qs].init()
                 bars.mb_o_full[qs].init()
                 bars.mb_o_empty[qs].init()
                 if cutlass.const_expr(IS_QO_ALIAS):
@@ -1150,6 +1188,7 @@ def _kernel(
             score_max_tensor=score_max_tensor,
             score_sum_exp_tensor=score_sum_exp_tensor,
             bi_slot_smem=bi_slot_smem,
+            mb_s_free=mb_s_free,
         )
 
     elif warp_idx == CFG.MMA_WARP_ID:
@@ -1174,6 +1213,7 @@ def _kernel(
                     cta_in_pair=cta_in_pair,
                     qh_per_kh=qh_per_kh,
                     qk_negate_bit=runtime_scale_negate_bit(scale_softmax_log2),
+                    mb_s_free=mb_s_free,
                 )
             else:
                 _mma_warp_quiet(tmem_ptr_i32, bars)
@@ -1196,6 +1236,7 @@ def _kernel(
                 cta_in_pair=cta_in_pair,
                 qh_per_kh=qh_per_kh,
                 qk_negate_bit=runtime_scale_negate_bit(scale_softmax_log2),
+                mb_s_free=mb_s_free,
             )
 
     elif warp_idx == CFG.TMALDG_WARP_ID:
@@ -2375,6 +2416,7 @@ def _mma_warp_group(
     cta_in_pair,
     qh_per_kh,
     qk_negate_bit=None,
+    mb_s_free=None,
 ):
     """Unified MMA warp — cga1 / cga2-leader x MASK_NONE / PADDED / CAUSAL / SWA,
     spill-free in CFG.OTHER_REGS (40).  Non-leader under cga2 uses _mma_warp_quiet.
@@ -2465,6 +2507,7 @@ def _mma_warp_group(
     q_full_phase = cutlass.Int32(0)
     kv_state = PipelineState.start(phase=0)
     bmm2_ready_phase = cutlass.Int32(0)
+    s_free_phase = cutlass.Int32(0)
     # Initialised unconditionally so type is stable across const_expr branches.
     empty_mainloop_phase = cutlass.Int32(0)
     # Stats-consumed gate (one flip per tile per sub-tile): the prologue BMM1
@@ -2521,6 +2564,15 @@ def _mma_warp_group(
                 old_state = kv_state
                 kv_state = advance(kv_state, CFG.STAGES_KV)
 
+                if cutlass.const_expr(_XP):
+                    # BMM1 sub 0 for this kv ahead of the previous kv's BMM2 (P0 does not live in S0).
+                    bars.mb_k_full[kv_state.idx].wait(kv_state.phase, spin=SPIN_RING_WAITS)
+                    desc_K = sK[kv_state.idx].desc()
+                    mb_s_free[0].wait(s_free_phase)
+                    mma_ss(bmm1_desc, desc_Q0, desc_K, (tmem_raw.subview(LAYOUT.S0_OFF)))
+                    elect_p = nvvm.elect_sync()
+                    bars.mb_bmm1_done[0].arrive(mcast_mask=mcast_mask, cta_group=CFG.CTA_MMA, pred=elect_p)
+
                 bars.mb_v_full[old_state.idx].wait(old_state.phase, spin=SPIN_RING_WAITS)
                 desc_V = sV[old_state.idx].desc()
                 is_not_first_bmm2 = cutlass.Boolean(kv_loop != (kv_left + cutlass.Int32(1)))
@@ -2549,12 +2601,20 @@ def _mma_warp_group(
                 elect_p = nvvm.elect_sync()
                 bars.mb_bmm2_done[0].arrive(mcast_mask=mcast_mask, cta_group=CFG.CTA_MMA, pred=elect_p)
 
-                # BMM1 sub 0 for next kv
-                bars.mb_k_full[kv_state.idx].wait(kv_state.phase, spin=SPIN_RING_WAITS)
-                desc_K = sK[kv_state.idx].desc()
-                mma_ss(bmm1_desc, desc_Q0, desc_K, (tmem_raw.subview(LAYOUT.S0_OFF)))
-                elect_p = nvvm.elect_sync()
-                bars.mb_bmm1_done[0].arrive(mcast_mask=mcast_mask, cta_group=CFG.CTA_MMA, pred=elect_p)
+                if cutlass.const_expr(_XP):
+                    # BMM1 sub 1 for this kv: BMM2 sub 0 (P0 in S1's tail) is issued above.
+                    mb_s_free[1].wait(s_free_phase)
+                    mma_ss(bmm1_desc, desc_Q1, desc_K, (tmem_raw.subview(LAYOUT.S1_OFF)))
+                    elect_p = nvvm.elect_sync()
+                    bars.mb_bmm1_done[1].arrive(mcast_mask=mcast_mask, cta_group=CFG.CTA_MMA, pred=elect_p)
+                    bars.mb_k_empty[kv_state.idx].arrive(mcast_mask=mcast_mask, cta_group=CFG.CTA_MMA, pred=elect_p)
+                else:
+                    # BMM1 sub 0 for next kv
+                    bars.mb_k_full[kv_state.idx].wait(kv_state.phase, spin=SPIN_RING_WAITS)
+                    desc_K = sK[kv_state.idx].desc()
+                    mma_ss(bmm1_desc, desc_Q0, desc_K, (tmem_raw.subview(LAYOUT.S0_OFF)))
+                    elect_p = nvvm.elect_sync()
+                    bars.mb_bmm1_done[0].arrive(mcast_mask=mcast_mask, cta_group=CFG.CTA_MMA, pred=elect_p)
 
                 # BMM2 sub-tile 1
                 bars.mb_bmm2_ready[1 * CFG.N_BMM2_CHUNKS + 0].wait(bmm2_ready_phase, spin=SPIN_RING_WAITS)
@@ -2577,13 +2637,16 @@ def _mma_warp_group(
                 bars.mb_bmm2_done[1].arrive(mcast_mask=mcast_mask, cta_group=CFG.CTA_MMA, pred=elect_p)
                 bars.mb_v_empty[old_state.idx].arrive(mcast_mask=mcast_mask, cta_group=CFG.CTA_MMA, pred=elect_p)
 
-                # BMM1 sub 1 for next kv
-                mma_ss(bmm1_desc, desc_Q1, desc_K, (tmem_raw.subview(LAYOUT.S1_OFF)))
-                elect_p = nvvm.elect_sync()
-                bars.mb_bmm1_done[1].arrive(mcast_mask=mcast_mask, cta_group=CFG.CTA_MMA, pred=elect_p)
-                bars.mb_k_empty[kv_state.idx].arrive(mcast_mask=mcast_mask, cta_group=CFG.CTA_MMA, pred=elect_p)
+                if cutlass.const_expr(not _XP):
+                    # BMM1 sub 1 for next kv
+                    mma_ss(bmm1_desc, desc_Q1, desc_K, (tmem_raw.subview(LAYOUT.S1_OFF)))
+                    elect_p = nvvm.elect_sync()
+                    bars.mb_bmm1_done[1].arrive(mcast_mask=mcast_mask, cta_group=CFG.CTA_MMA, pred=elect_p)
+                    bars.mb_k_empty[kv_state.idx].arrive(mcast_mask=mcast_mask, cta_group=CFG.CTA_MMA, pred=elect_p)
 
                 bmm2_ready_phase = bmm2_ready_phase ^ 1
+                if cutlass.const_expr(_XP):
+                    s_free_phase = s_free_phase ^ 1
 
             # Epilogue: BMM2 for last kv (always runs — n_kv >= 1).
             # Under QO_ALIAS the TMA-LDG Q-reload gate is mb_q_o_alias (fired by
@@ -2640,6 +2703,11 @@ def _mma_warp_group(
 
             bmm2_ready_phase = bmm2_ready_phase ^ 1
             kv_state = advance(kv_state, CFG.STAGES_KV)
+            if cutlass.const_expr(_XP):
+                # The last kv's alpha reads: one s_free phase per sub-tile per kv, the loop waited all but this one.
+                mb_s_free[0].wait(s_free_phase)
+                mb_s_free[1].wait(s_free_phase)
+                s_free_phase = s_free_phase ^ 1
 
         # One correction-epilogue arrive per tile per sub-tile — flip once per tile.
         stats_read_phase = stats_read_phase ^ 1
@@ -2880,6 +2948,11 @@ def _softmax_kv_body(
     reg_S = RegTile(reg_S_vec, size=CFG.TILE_N)
     current_max = current_max_unscaled * scale_log2  # -inf when the whole iteration is masked
 
+    if cutlass.const_expr(_XP):
+        # This group's S is in registers: the other group may store its P into this slot's tail.
+        nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.LOAD)
+        nvvm.barrier_cta_arrive(_NB_XP_P1 if sub_tile_id == 0 else _NB_XP_P0, 256)
+
     # WG1 waits for WG0's handoff: after alpha for the D64 schedule, otherwise after P1.
     if sub_tile_id == 1:
         nvvm.barrier_cta_sync(barrier_id=8, thread_count=256)
@@ -2949,6 +3022,9 @@ def _softmax_kv_body(
     # Hoist chunk 0's sum before the cast to overlap with the cast's FFMA chain.
     hoisted_sum = row_sum_sigma(chunk_P_0) if cutlass.const_expr(BI) else row_reduction_pair(chunk_P_0)
     chunk_P_0_fp16 = chunk_P_0.to(STORAGE_DTYPE)
+    if cutlass.const_expr(_XP):
+        # P lands in the other group's S slot: wait until that group has loaded it.
+        nvvm.barrier_cta_sync(barrier_id=_NB_XP_P0 if sub_tile_id == 0 else _NB_XP_P1, thread_count=256)
     nvvm.tcgen05_st(
         "32x32b",
         nvvm.make_tmem_ptr(p_addr_base, cutlass.Float32),
@@ -3412,6 +3488,9 @@ def _softmax_warp_group(
         # critical path so alpha publish + stat_full fire happen back-to-back.
         bars.mb_stat_empty[sub_tile_id].wait(stat_empty_phase, spin=SPIN_RING_WAITS)
         stat_empty_phase = stat_empty_phase ^ 1
+        if cutlass.const_expr(_XP):
+            if sub_tile_id == 1:
+                nvvm.barrier_cta_sync(barrier_id=_NB_XP_P1, thread_count=256)
         # 3-segment kv loop: LEFT-masked / fully-unmasked / RIGHT-masked.
         # At MASK_NONE bounds collapse so the two masked sub-loops have empty range and fold out.
         if cutlass.const_expr(_INF_MASK_ARM):
@@ -3595,6 +3674,10 @@ def _softmax_warp_group(
                     kv_left=bounds.left,
                 )
 
+        if cutlass.const_expr(_XP):
+            if sub_tile_id == 0:
+                nvvm.barrier_cta_arrive(_NB_XP_P1, 256)
+
         # End-of-kv: publish (total_max, total_sum_final) to TMEM Stats — corr reads it for LSE.
         total_sum_scalar = total_sum[0] + total_sum[1]
 
@@ -3742,6 +3825,7 @@ def _correction_warp_group(
     score_sum_exp_tensor: Optional[cute.Tensor] = None,
     thd_origins=None,
     bi_slot_smem=None,
+    mb_s_free=None,
 ):
     """Correction warp group: 4 warps x 32 lanes = 128 lanes, 1 lane per O row.
 
@@ -3826,6 +3910,8 @@ def _correction_warp_group(
             for qs in cutlass.range_constexpr(CFG.TILES_Q):
                 bars.mb_stat_full[qs].wait(stat_full_phase, spin=SPIN_RING_WAITS)
                 bars.mb_stat_empty[qs].arrive()
+                if cutlass.const_expr(_XP):
+                    mb_s_free[qs].arrive(leader_cta_id=leader_cta_id, cta_group=CFG.CTA_MMA)
             stat_full_phase = stat_full_phase ^ 1
         else:
             # Empty-mainloop: corr fires (DSMEM-arrive on leader at cga2); MMA fires bmm2_done[0/1] via multicast.
@@ -3857,6 +3943,8 @@ def _correction_warp_group(
                 all_alpha_one = vote_sync(0xFFFFFFFF, alpha_is_one, VoteSync.ALL)
 
                 bars.mb_stat_empty[qs].arrive()
+                if cutlass.const_expr(_XP):
+                    mb_s_free[qs].arrive(leader_cta_id=leader_cta_id, cta_group=CFG.CTA_MMA)
 
                 if cutlass.const_expr(BI_OM):
                     # The merge's first loads do not depend on the PV in flight: issue them before its wait.
