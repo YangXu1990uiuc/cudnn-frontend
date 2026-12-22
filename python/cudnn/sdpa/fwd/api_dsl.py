@@ -4829,9 +4829,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                     and not self.thd_decode_leg
                     and not self._fp8
                     and self.flavor == (128, 128)
-                    # Qualified prefill variants of the shared template.
-                    # Other variants keep their existing compiled record.
-                    and ((self._device_cc == (10, 0) and self.dtype == torch.bfloat16) or (self._device_cc == (10, 7) and self.paged))
+                    # Qualified prefill variants of the shared template; paged only (a contiguous
+                    # single long sequence runs slower specialized). Other variants keep their record.
+                    and self.paged
+                    and ((self._device_cc == (10, 0) and self.dtype == torch.bfloat16) or self._device_cc == (10, 7))
                 )
             )
             and self.batch_size == 1,
