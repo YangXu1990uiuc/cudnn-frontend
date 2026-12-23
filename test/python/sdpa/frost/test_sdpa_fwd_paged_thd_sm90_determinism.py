@@ -12,17 +12,21 @@ pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.skipif(_SM != 90, reason
 
 
 @pytest.mark.parametrize(
-    "dtype_name,d,packed,split_kv,page,h,sq,window",
+    "dtype_name,d,packed,split_kv,page,h,sq,window,multi_q",
     [
-        ("float16", 128, False, 1, 16, 8, 33, 700),
-        ("bfloat16", 128, True, 1, 64, 8, 33, 700),
-        ("float16", 128, True, 7, 16, 8, 33, 700),
-        ("bfloat16", 256, True, 3, 8, 8, 33, 700),
-        ("bfloat16", 64, True, 16, 16, 8, 33, 700),
+        ("float16", 128, False, 1, 16, 8, 33, 700, False),
+        ("bfloat16", 128, True, 1, 64, 8, 33, 700, False),
+        ("float16", 128, True, 7, 16, 8, 33, 700, False),
+        ("bfloat16", 256, True, 3, 8, 8, 33, 700, False),
+        ("bfloat16", 64, True, 16, 16, 8, 33, 700, False),
         # Whole non-dividing groups (an unwindowed MTP envelope): G6 holds ten tokens per tile, so a 16-token sequence spans
         # two tiles and a dead row names the next tile's first live token; G5 packs no divisor at all.
-        ("bfloat16", 128, True, 1, 16, 12, 16, None),
-        ("float16", 128, True, 3, 16, 10, 16, None),
+        ("bfloat16", 128, True, 1, 16, 12, 16, None, False),
+        ("float16", 128, True, 3, 16, 10, 16, None, False),
+        # The pinned 128-row multi-Q plan (engine 20541): unpacked, unsplit, no sink or window; byte checks only, no golden.
+        ("bfloat16", 128, False, 1, 16, 8, 33, None, True),
+        ("float16", 64, False, 1, 64, 8, 33, None, True),
+        ("bfloat16", 256, False, 1, 32, 8, 33, None, True),
     ],
     ids=[
         "fp16-d128-unpacked",
@@ -32,9 +36,12 @@ pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.skipif(_SM != 90, reason
         "bf16-d64-packed-split16",
         "bf16-d128-whole-g6",
         "fp16-d128-whole-g5-split3",
+        "bf16-d128-multi-q",
+        "fp16-d64-multi-q",
+        "bf16-d256-multi-q",
     ],
 )
-def test_thd_batch_and_golden(dtype_name, d, packed, split_kv, page, h, sq, window):
+def test_thd_batch_and_golden(dtype_name, d, packed, split_kv, page, h, sq, window, multi_q):
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
 
     dtype = getattr(torch, dtype_name)
@@ -48,8 +55,8 @@ def test_thd_batch_and_golden(dtype_name, d, packed, split_kv, page, h, sq, wind
     vt = torch.stack([torch.randperm(pool, generator=rng)[:blocks] for _ in range(5)]).int().cuda()
     # Ragged Q over partial pages, an empty sequence, a one-key sequence and a long cache that crosses split spans.
     qlens, klens = [min(n, sq) for n in (33, 9, 0, 1, 16)], [1024, 1, 0, 65, 1000]
-    sink = torch.linspace(-0.5, 0.5, h, device="cuda")
-    inputs = dict(q=q, k=k, v=v, kt=kt, vt=vt, sink=sink)
+    sink = None if multi_q else torch.linspace(-0.5, 0.5, h, device="cuda")
+    inputs = dict(q=q, k=k, v=v, kt=kt, vt=vt) | ({} if multi_q else dict(sink=sink))
     before = snapshot(inputs)
     plans = {}
 
@@ -82,18 +89,21 @@ def test_thd_batch_and_golden(dtype_name, d, packed, split_kv, page, h, sq, wind
                 is_causal=True,
                 causal_bottom_right=True,
                 window_size_left=window,
-                has_sink=True,
+                has_sink=not multi_q,
                 seq_kv_lens_present=True,
                 paged_page_size=page,
                 paged_max_seq_len_kv=page * blocks,
                 split_kv=split_kv,
                 pack_gqa=packed,
+                tile_m=128 if multi_q else None,
             )
             api.check_support()
             api.compile()
-            assert api._k_mod.__file__.endswith("sm90/f16_three_wg/kernel.py")
-            assert api._k_mod.PARAMS.page_size == page and api._k_mod.PARAMS.thd_varlen and api._k_mod.PARAMS.split_kv == split_kv
-            assert api._k_mod.PARAMS.pack_whole == (packed and window is None and 64 % (h // kh) != 0)
+            assert api._k_mod.__file__.endswith("sm90/d128_f16_multi_q/kernel.py" if multi_q else "sm90/f16_three_wg/kernel.py")
+            assert api._k_mod.PARAMS.page_size == page and api._k_mod.PARAMS.thd_varlen
+            if not multi_q:
+                assert api._k_mod.PARAMS.split_kv == split_kv
+                assert api._k_mod.PARAMS.pack_whole == (packed and window is None and 64 % (h // kh) != 0)
             plans[b] = api
         api = plans[b]
         ws = torch.empty(max(1, api.scratch_workspace_bytes()), dtype=torch.uint8, device="cuda")
@@ -114,7 +124,7 @@ def test_thd_batch_and_golden(dtype_name, d, packed, split_kv, page, h, sq, wind
             diagonal = torch.arange(nq)[:, None] + nk - nq
             keys = torch.arange(nk)[None, :]
             scores.masked_fill_((keys > diagonal) | ((keys < diagonal - window) if window else False), -torch.inf)
-            all_scores = torch.cat([scores, sink.cpu().double().view(h, 1, 1).expand(h, nq, 1)], -1)
+            all_scores = scores if sink is None else torch.cat([scores, sink.cpu().double().view(h, 1, 1).expand(h, nq, 1)], -1)
             ref_o = (all_scores.softmax(-1)[..., :nk].nan_to_num() @ vv).transpose(0, 1)
             ref_lse = all_scores.logsumexp(-1).t()
             torch.testing.assert_close(oflat[offset : offset + nq].cpu().double(), ref_o, atol=0.004, rtol=0.02)
@@ -140,5 +150,7 @@ def test_thd_batch_and_golden(dtype_name, d, packed, split_kv, page, h, sq, wind
     q[1].copy_(neighbour)
     before = snapshot(inputs)
     actual = assert_replays(lambda: run([0, 1, 2]), repeats=3)
+    if multi_q:
+        return
     tag = (f"-split{split_kv}" if split_kv > 1 else "") + (f"-h{h}" if h != 8 else "")
     assert_golden(f"sdpa-sm90-half-d{d}-thd-paged-{dtype_name}-pack{int(packed)}-page{page}{tag}", inputs, actual)

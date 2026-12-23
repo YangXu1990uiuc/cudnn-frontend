@@ -642,8 +642,10 @@ class SM90FusedMultiHeadAttentionForward:
         self.page_size = page_size
         # A page and a KV tile can meet inside either one. Boxes divide both, keeping the slab pitch of the full tile.
         self.kv_tma_rows = gcd(page_size, self.KV_TILE)
-        if page_size and (thd_varlen or page_size % 8 or not self.dense_kv_lengths):
-            raise ValueError("prefill_d128_f16_sm90: paged K/V needs dense Q, device KV lengths and pages divisible by 8")
+        if page_size and (page_size % 8 or not (self.dense_kv_lengths or thd_varlen)):
+            raise ValueError("prefill_d128_f16_sm90: paged K/V needs device KV lengths and pages divisible by 8")
+        # A page's tail rows past kv_len hold stale tokens (NaN included), as dense padding does; P=0 cannot suppress them.
+        self.kv_tail_clear = self.dense_kv_lengths or (thd_varlen and page_size > 0)
         if self.fp8 and page_size and self.kv_tma_rows != min(page_size, self.KV_TILE):
             raise ValueError("prefill_d128_f16_sm90: FP8 page size must divide the KV tile or be a multiple of it")
         if page_size and not self.fp8 and (batch_invariant or self.low_bit_kv or has_bias):
@@ -764,15 +766,16 @@ class SM90FusedMultiHeadAttentionForward:
             self.bias_wg_elems = self.WG_ROWS * self.KV_TILE
             self.bias_slab_elems = self.WG_ROWS * self.swizzle_chunk_elems
 
-    def tma_slice(self, tma_desc, head_idx, seq_coord, batch_idx, tma_order, desc_ptr=None):
+    def tma_slice(self, tma_desc, head_idx, seq_coord, batch_idx, tma_order, desc_ptr=None, batched=False):
         """Return one TMA box at view coordinates ``(batch, head, token, d=0)``.
 
         The coordinates are listed in the map's own axis order: ``tma_order`` is the port's
         ``self.tma_orders`` entry, the view modes ``__call__`` listed innermost first. THD maps
-        drop the batch axis, ``(head, token, d)``; ``desc_ptr`` names a setup-launch map in
-        global memory in place of ``tma_desc`` (THD K, V and O).
+        drop the batch axis, ``(head, token, d)``, except ``batched`` ones (paged K/V pools, batch = page);
+        ``desc_ptr`` names a setup-launch map in global memory in place of ``tma_desc`` (THD K, V and O).
         """
-        view = (head_idx, seq_coord, cutlass.Int32(0)) if self.thd_varlen else (batch_idx, head_idx, seq_coord, cutlass.Int32(0))
+        three_d = self.thd_varlen and not batched
+        view = (head_idx, seq_coord, cutlass.Int32(0)) if three_d else (batch_idx, head_idx, seq_coord, cutlass.Int32(0))
         return GmemTileTmaSlice(tma_desc, tuple(view[mode] for mode in tma_order), desc_ptr=desc_ptr)
 
     @cute.jit
@@ -827,7 +830,7 @@ class SM90FusedMultiHeadAttentionForward:
                 page = cutlass.Int32(-1)
                 if token < limit:
                     page = table[work.batch, token // self.page_size]
-                source = self.tma_slice(tma_desc, work.kv_head, token % self.page_size, page, order)
+                source = self.tma_slice(tma_desc, work.kv_head, token % self.page_size, page, order, batched=True)
                 chunk = SimpleNamespace(
                     base=s_dst.base.subview(part * self.kv_tma_rows * s_dst.tma_granu_elems),
                     tma_loads_per_tile=s_dst.tma_loads_per_tile,
@@ -1371,7 +1374,7 @@ class SM90FusedMultiHeadAttentionForward:
             rescale_output(output, alpha)
         if not v_ready:
             bars.mb_tma_v_full[stage].wait(kv_full_state.phase)
-        if cutlass.const_expr(self.dense_kv_lengths and is_first_kv_tile):
+        if cutlass.const_expr(self.kv_tail_clear and is_first_kv_tile):
             self.sanitize_v_tail(basic_params, stage)
         mma_pv(tile, probability_words, is_first_kv_tile, ab_dtype=self.storage_dtype, k_steps=self.pv_k_steps, v_slab_units=self.HEAD_V * 8)
         prims.bar_warp_sync(cute.arch.FULL_MASK)
@@ -1683,7 +1686,7 @@ class SM90FusedMultiHeadAttentionForward:
         rescale_output(output, softmax_params.alpha.load(0, 2))
         # V(t-1) was issued before K(t), so this wait almost always passes at once.
         bars.mb_tma_v_full[v_stage].wait(v_state.phase)
-        if cutlass.const_expr(self.dense_kv_lengths):
+        if cutlass.const_expr(self.kv_tail_clear):
             if kv_step == 1:
                 self.sanitize_v_tail(basic_params, v_stage)
         # Every PV accumulates: O starts at zero (compute_warp_group), so PV(0) needs no first form.
@@ -1719,7 +1722,7 @@ class SM90FusedMultiHeadAttentionForward:
         probability_words = p_words.load(0, self.p_words).bitcast(cutlass.Uint32)
         rescale_output(pv_tile.o_regs, softmax_params.alpha.load(0, 2))
         bars.mb_tma_v_full[stage].wait(v_state.phase)
-        if cutlass.const_expr(self.dense_kv_lengths):
+        if cutlass.const_expr(self.kv_tail_clear):
             if basic_params.work.iterations == 1:
                 self.sanitize_v_tail(basic_params, stage)
         mma_pv(pv_tile, probability_words, False, ab_dtype=self.storage_dtype, k_steps=self.pv_k_steps, v_slab_units=self.HEAD_V * 8)
@@ -2162,11 +2165,11 @@ class SM90FusedMultiHeadAttentionForward:
             tile, group = walk_item(item, walk_unit(item, cta, self.walk), self.walk)
             return self.work_record(tile, group % self.heads, group // self.heads)
         if cutlass.const_expr(self.thd_varlen):
-            meta, n_batch, _ = schedule
+            meta, n_batch, _, tables = schedule
             tile, batch, head = thd_decode_unit_prefix(
                 cutlass.make_array_view(meta), n_batch, item, cutlass.Int32(self.heads), cutlass.Int32(self.Q_TILE), self.mask_flags & MASK_CAUSAL != 0
             )
-            return self.unit_work(tile, head, batch, n_batch, None, meta)
+            return self.unit_work(tile, head, batch, n_batch, None, meta, block_tables=tables)
         tile = item % self.q_tiles
         if cutlass.const_expr(self.sched_policy == SCHED_NATURAL and self.q_tiles == 1 and self.mask_flags & MASK_CAUSAL):
             # One Q tile, causal: the tile is 0 for every item, written as a division by the item count (item < items)
@@ -2417,7 +2420,7 @@ class SM90FusedMultiHeadAttentionForward:
     def item_params(self, cta, work):
         """One item's basic_params and mma_params, as compute_warp_group builds them."""
         row_base = work.q_base + cta.w * self.WG_ROWS
-        basic_params = SimpleNamespace(bars=cta.bars, local_tid=cta.local_tid, work=work, row_base=row_base)
+        basic_params = SimpleNamespace(bars=cta.bars, local_tid=cta.local_tid, work=work, row_base=row_base, sV=cta.sV)
         mma_params = SimpleNamespace(o_regs=cta.output, q_desc=cta.q_desc, k_desc=cta.k_desc, v_desc=cta.v_desc)
         return basic_params, mma_params
 
@@ -2657,6 +2660,7 @@ class SM90FusedMultiHeadAttentionForward:
             score_max=side_ports[1],
             score_sum_exp=side_ports[2],
             sO=sO,
+            sV=sV,
             tma_o_desc=tma_o_desc,
             qk=cutlass.Array(cutlass.Float32, 2 * self.qk_row_slots, alignment=16),
             output=cutlass.Array(cutlass.Float32, self.o_fragment_slots, alignment=16),
@@ -2702,6 +2706,9 @@ class SM90FusedMultiHeadAttentionForward:
             q_end, q_offset = cutlass.Int32(meta[n_batch + batch + 1]), cutlass.Int32(meta[n_batch + batch])
             q_len = q_end - q_offset
             kv_len = cutlass.Int32(meta[batch])
+            if cutlass.const_expr(self.page_size > 0):
+                # The page table's width bounds the walk; no K/V map clamps a pool.
+                kv_len = cute.math.min(cute.math.max(kv_len, cutlass.Int32(0)), cutlass.Int32(self.s_kv))
             kv_offset = cutlass.Int32(meta[2 * n_batch + 1 + batch])
             base = cute.recast_ptr(seq_kv_lens.iterator + THD_MAPS_OFF(n_batch), dtype=cutlass.Int64).raw_ptr().tospace(cutlass.AddressSpace.generic)
             o_desc_ptr = base + batch * TENSOR_MAP_QWORDS
@@ -2986,7 +2993,8 @@ class SM90FusedMultiHeadAttentionForward:
             schedule = None
             if cutlass.const_expr(THD_PERSISTENT):
                 ctr = ctr + THD_CTR_OFF(thd_batch)
-                schedule = (seq_kv_lens, thd_batch, seq_kv_lens[THD_LIVE_OFF(thd_batch)])
+                tables = (block_table, block_table_v) if cutlass.const_expr(self.page_size > 0) else None
+                schedule = (seq_kv_lens, thd_batch, seq_kv_lens[THD_LIVE_OFF(thd_batch)], tables)
             claim = SimpleNamespace(
                 rz=rz,
                 schedule=schedule,
@@ -3243,9 +3251,9 @@ class SM90FusedMultiHeadAttentionForward:
             ``None`` otherwise.
         """
 
-        def port_tma_desc(tensor, rows, stride_order, swizzle=self.tma_swizzle, box_cols=self.swizzle_chunk_elems):
+        def port_tma_desc(tensor, rows, stride_order, swizzle=self.tma_swizzle, box_cols=self.swizzle_chunk_elems, batched=False):
             box = (1, 1, rows, box_cols)
-            if cutlass.const_expr(self.thd_varlen):
+            if cutlass.const_expr(self.thd_varlen and not batched):
                 # THD maps are (H, tokens, D) over the packed total; a zero-extent map is invalid, so keep one unread token.
                 tokens = cute.math.max(cutlass.Int32(tensor.shape[2]), cutlass.Int32(1))
                 tensor = cute.make_tensor(tensor.iterator, cute.make_layout((tensor.shape[1], tokens, tensor.shape[3]), stride=tensor.stride[1:]))
@@ -3258,8 +3266,8 @@ class SM90FusedMultiHeadAttentionForward:
         kv_swizzle = cuda.TensorMapSwizzle.s64b if cutlass.const_expr(self.low_bit_kv) else self.tma_swizzle
         tma_q_desc, tma_k_desc, tma_v_desc, tma_o_desc = (
             port_tma_desc(q, self.Q_TILE, self.tma_orders[0]),
-            port_tma_desc(k, self.kv_tma_rows, self.tma_orders[1], kv_swizzle),
-            port_tma_desc(v, self.kv_tma_rows, self.tma_orders[2], kv_swizzle),
+            port_tma_desc(k, self.kv_tma_rows, self.tma_orders[1], kv_swizzle, batched=self.page_size > 0),
+            port_tma_desc(v, self.kv_tma_rows, self.tma_orders[2], kv_swizzle, batched=self.page_size > 0),
             port_tma_desc(o, self.WG_ROWS, self.tma_orders[3], box_cols=self.o_chunk_elems),
         )
         if cutlass.const_expr(self.fp8 != (fp8_scales is not None)):
@@ -3323,7 +3331,7 @@ class SM90FusedMultiHeadAttentionForward:
                 token_strides,
                 capacities,
                 self.thd_origins,
-                False,
+                self.page_size > 0,
                 False,
                 schedule,
             ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
@@ -3346,7 +3354,7 @@ class SM90FusedMultiHeadAttentionForward:
                 cutlass.Int64(o.stride[2]),
                 cutlass.Int32(self.Q_TILE),
                 grid[0] if cutlass.const_expr(self.persistent) else q_tiles * cutlass.Int32(self.heads) * n_batch,
-                clamp_kv=True,
+                clamp_kv=self.page_size == 0,
                 rank_by_kv=self.persistent,
             ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
         if cutlass.const_expr(self.has_sink != (sinks is not None)):
@@ -3514,15 +3522,21 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
     # Axis order is plan metadata, shared by descriptor construction and kernel
     # coordinates: D first, then the other modes by stride. Physical strides are Int64
     # runtime leaves in the pointer host.
-    def order(stride, shape):
-        if PARAMS.thd_varlen:
-            # THD views are (H, tokens, D), heads inside tokens (the D512 template's order).
+    def order(stride, shape, pool=False):
+        if PARAMS.thd_varlen and not pool:
+            # THD views are (H, tokens, D), heads inside tokens (the D512 template's order); page pools keep four modes.
             return (2, 0, 1)
         return (3, *sorted(range(3), key=lambda mode: (stride[mode], shape[mode], mode)))
 
+    paged = PARAMS.page_size > 0
     kernel.tma_orders = tuple(
-        order(stride, shape)
-        for stride, shape in ((q_stride, (b, h_q, s_q)), (k_stride, (b, h_kv, s_kv)), (v_stride, (b, h_kv, s_kv)), (o_stride, (b, h_q, s_q)))
+        order(stride, shape, pool)
+        for stride, shape, pool in (
+            (q_stride, (b, h_q, s_q), False),
+            (k_stride, (b, h_kv, s_kv), paged),
+            (v_stride, (b, h_kv, s_kv), paged),
+            (o_stride, (b, h_q, s_q), False),
+        )
     )
     kernel.thd_lse_head_stride = int(lse_stride[1]) if PARAMS.thd_varlen and lse_stride else 0
     lse_head_major = bool(PARAMS.thd_varlen and lse_stride and thd_stats_packing(lse_stride[1], lse_stride[2], h_q) == "head_major")

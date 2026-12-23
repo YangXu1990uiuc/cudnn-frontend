@@ -89,6 +89,7 @@ MULTI_Q_THD_GEOMETRY = {
     D256_FLAVOR: MULTI_Q_GEOMETRY[D256_FLAVOR],
 }
 MULTI_Q_PAGED_FEATURES = frozenset({"paged", "lengths"})
+MULTI_Q_PAGED_THD_FEATURES = MULTI_Q_PAGED_FEATURES | {"thd"}
 MULTI_Q_PAGED_GEOMETRY = {
     **MULTI_Q_GEOMETRY,
     (64, 64): (128, 2, True),
@@ -650,10 +651,12 @@ def multi_q_paged_length_decline(s_kv: int, page_size: int, tile_n: int) -> str 
 
 
 def multi_q_paged_decline(facts) -> str | None:
-    """Pinned half multi-Q serving dense queries over page pools. Leave the policy row's tile selection unchanged."""
+    """Pinned half multi-Q serving dense or THD queries over page pools. Leave the policy row's tile selection unchanged."""
     declared = _graph_declared(facts, False, 1)
-    if facts.seq_kv_t is None or declared != MULTI_Q_PAGED_FEATURES:
-        return "SM90 paged multi-Q requires dense Q and device KV lengths without bias, sink or window"
+    if facts.seq_kv_t is None or declared not in (MULTI_Q_PAGED_FEATURES, MULTI_Q_PAGED_THD_FEATURES):
+        return "SM90 paged multi-Q requires device KV lengths without bias, sink or window"
+    if facts.thd and (facts.d_qk, facts.d_v) not in MULTI_Q_THD_GEOMETRY:
+        return f"SM90 paged multi-Q with THD Q serves exact (D_QK, D_V) in {sorted(MULTI_Q_THD_GEOMETRY)}"
     tile_n = MULTI_Q_PAGED_GEOMETRY[facts.d_qk, facts.d_v][0]
     return multi_q_paged_length_decline(facts.s_kv, facts.page_size, tile_n) or _row_graph_declines(facts, declared)
 
@@ -915,11 +918,11 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
             raise ValueError("SM90 D128 per-batch lengths require one work tile per CTA")
         fp8_paged = params.dtype_qkv in (DTYPE_E4M3, DTYPE_E5M2) and flavor == D128_FLAVOR
         half_paged = (
-            flavor in MULTI_Q_GEOMETRY
+            flavor in (MULTI_Q_THD_GEOMETRY if persistent_thd else MULTI_Q_GEOMETRY)
             and params.dtype_qkv in (DTYPE_FP16, DTYPE_BF16)
             and params.dtype_kv == -1
             and not params.batch_invariant
-            and declared == MULTI_Q_PAGED_FEATURES
+            and declared == (MULTI_Q_PAGED_THD_FEATURES if persistent_thd else MULTI_Q_PAGED_FEATURES)
         )
         limits = MULTI_Q_THD_NOT_SERVED if persistent_thd else NOT_SERVED[flavor]
         for feature, label in limits.items():

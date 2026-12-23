@@ -66,3 +66,20 @@ def test_origins_past_bound_output(overflow, stats_layout, splits):
 def test_stale_last_page_tail(splits):
     """NaN K/V rows past kv_len in the last live page never reach O: live rows match the reference."""
     _check_origins(128, "bfloat16", "hnd", "token", 1, splits, True, kv_bound=1024, allow_sm90=True, stale_tail=True)
+
+
+@pytest.mark.parametrize(
+    "dim,dtype_name,pool_layout,stats_layout,page,stale_tail",
+    [
+        pytest.param(128, "bfloat16", "hnd", "token", 16, False, marks=pytest.mark.L0, id="bf16_d128_page16"),
+        pytest.param(128, "bfloat16", "hnd", "token", 64, True, marks=pytest.mark.L0, id="bf16_d128_stale_tail"),
+        pytest.param(64, "float16", "nhd", "head", 64, False, marks=pytest.mark.L1, id="fp16_d64_page64"),
+        pytest.param(256, "bfloat16", "mixed", "token", 32, False, marks=pytest.mark.L1, id="bf16_d256_page32"),
+        pytest.param((192, 128), "bfloat16", "nhd", "token", 128, False, marks=pytest.mark.L1, id="bf16_d192x128_page128"),
+    ],
+)
+def test_multi_q_pinned(dim, dtype_name, pool_layout, stats_layout, page, stale_tail):
+    """THD Q over paged K/V on the pinned 128-row multi-Q tile: unsplit and unpacked."""
+    _check_origins(
+        dim, dtype_name, pool_layout, stats_layout, 1, 1, False, page_size=page, kv_bound=1024, allow_sm90=True, stale_tail=stale_tail, sm90_multi_q=True
+    )

@@ -51,6 +51,7 @@ from cudnn.sdpa.fwd.config_sm90 import (
     D64_FP8 as _SM90_D64_FP8,
     MULTI_Q_GEOMETRY as _SM90_MULTI_Q_GEOMETRY,
     MULTI_Q_PAGED_FEATURES as _SM90_MULTI_Q_PAGED_FEATURES,
+    MULTI_Q_PAGED_THD_FEATURES as _SM90_MULTI_Q_PAGED_THD_FEATURES,
     MULTI_Q_PAGED_GEOMETRY as _SM90_MULTI_Q_PAGED_GEOMETRY,
     MULTI_Q_THD_GEOMETRY as _SM90_MULTI_Q_THD_GEOMETRY,
     D128_CLAIM_NATURAL as _SM90_D128_CLAIM_NATURAL,
@@ -6584,12 +6585,13 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             selected_kernel is None
             and self.paged
             and self.tile_m == 128
-            and (d_qk, d_v) in _SM90_MULTI_Q_PAGED_GEOMETRY
-            and not (self.thd or self.batch_invariant or self._fp8)
+            and (d_qk, d_v) in (_SM90_MULTI_Q_THD_GEOMETRY if self.thd else _SM90_MULTI_Q_PAGED_GEOMETRY)
+            and not (self.batch_invariant or self._fp8)
         ):
             from cudnn.sdpa.fwd.kernels.sm90.d128_f16_multi_q.contract import Geometry
 
-            self._not_implemented_error_if(declared != _SM90_MULTI_Q_PAGED_FEATURES, "paged multi-Q supports only dense queries and per-batch lengths")
+            features = _SM90_MULTI_Q_PAGED_THD_FEATURES if self.thd else _SM90_MULTI_Q_PAGED_FEATURES
+            self._not_implemented_error_if(declared != features, "paged multi-Q supports only per-batch lengths, without bias, sink or window")
             self._selected_kernel = selected_kernel = Geometry(flavor=(d_qk, d_v), kv_tile=_SM90_MULTI_Q_PAGED_GEOMETRY[(d_qk, d_v)][0])
         self.flavor = selected_kernel.flavor if selected_kernel is not None else _sm90_pick_flavor(d_qk, d_v, pool, declared)
         if self._fp8 and (d_qk, d_v) == _SM90_D64_FP8 and self.tile_m in (None, 128):

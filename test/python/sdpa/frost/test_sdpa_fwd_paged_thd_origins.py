@@ -78,6 +78,7 @@ def test_paged_thd_origins_rebind_and_capture(
     allow_sm90=False,
     overflow=None,
     stale_tail=False,
+    sm90_multi_q=False,
 ):
     import cudnn
     import torch
@@ -121,7 +122,7 @@ def test_paged_thd_origins_rebind_and_capture(
             else "sdpa_fwd_sm100_d128_multi_q"
         )
     if hopper:
-        engine = "sdpa_fwd_sm90_f16_three_wg"
+        engine = "sdpa_fwd_sm90_d128_multi_q" if sm90_multi_q else "sdpa_fwd_sm90_f16_three_wg"
     batch, heads, kv_heads, maximum, page, kv_max = (
         2,
         (24 if d_qk in (192, 576) else 16),
@@ -307,6 +308,8 @@ def test_paged_thd_origins_rebind_and_capture(
             knobs[cudnn.knob_type.TILE_N] = tile_n
         if sched_policy is not None:
             knobs[cudnn.knob_type.SCHED_POLICY] = sched_policy
+        if hopper and sm90_multi_q:
+            knobs[cudnn.knob_type.TILE_M] = 128
         if rubin and single_q:
             engine = "sdpa_fwd_sm107_d256_lookahead"
             knobs[cudnn.knob_type.WARP_SPEC_CFG] = 1

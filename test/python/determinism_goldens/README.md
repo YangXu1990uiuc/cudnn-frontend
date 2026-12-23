@@ -1610,6 +1610,24 @@ cold-cache runs on H100 with 9.31.0 passed all 18 with each DSL compiler
 python -m pytest -n0 -m L0 sdpa/frost/test_sdpa_fwd_paged_sm90.py -k 'admission or multi_q'
 ```
 
+### SM90 multi-Q with THD Q and paged KV
+
+| Explicit graph plan | Types | Outputs | Repeatability | Batch invariance |
+| --- | --- | --- | --- | --- |
+| 20541 with `TILE_M=128`, unpacked and unsplit, on its persistent THD work queue; D64, D128 and D256 tested | FP16, BF16 | O and FP32 Stats | Byte-identical | Byte-identical on the tested unmasked requests |
+
+The three `multi-q` cases of `test_thd_batch_and_golden` use five ragged requests over independent K and V page
+tables: 33-, 9-, 0-, 1- and 16-token Q over 1024-, 1-, 0-, 65- and 1000-token caches, with pages of 16, 32 and 64
+tokens. O and Stats matched an independent FP64 reference. The checks cover 4-fold replay, the packed origins of
+each request, a changed neighbour, a three-request batch, the untouched packed capacity tail and the source bytes.
+These plans take no sinks or windows, so the cases record no golden.
+
+On H100 NVL (cuDNN 9.30.0, CuTe DSL 4.8.0, Torch 2.14.1+cu130), all three passed. From `test/python`, run
+
+```bash
+python -m pytest -n0 -m L0 sdpa/frost/test_sdpa_fwd_paged_thd_sm90_determinism.py -k multi-q
+```
+
 ### SM90 paged MLA decode forward
 
 Engine 20540 produced repeatable, batch-invariant O and FP32 Stats on H100 80 GB HBM3
