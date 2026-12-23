@@ -190,8 +190,9 @@ def pair_split(batch, heads_kv, skv, sq, ratio, sms, masked=False, causal=False,
 PAIR_MAX_HEAD_SPLIT = 16
 # The makespan model prices no partial plane or fold, so past a few waves it still splits into CTAs that walk one or two
 # heads each and lose to split 1. Measured caps (B200 / B300): no split once the unsplit grid fills this many waves ...
-_PAIR_HEAD_SPLIT_MAX_WAVES = 3
-# ... and past this many waves of the split grid, each CTA keeps at least _PAIR_HEAD_SPLIT_MIN_HEADS query heads.
+_PAIR_HEAD_SPLIT_MAX_WAVES = 2.25
+# ... and, from one unsplit wave on, past this many waves of the split grid each CTA keeps at least
+# _PAIR_HEAD_SPLIT_MIN_HEADS query heads. Below one wave the model's split stands.
 _PAIR_HEAD_SPLIT_DENSE_WAVES = 2
 _PAIR_HEAD_SPLIT_MIN_HEADS = 4
 
@@ -207,7 +208,7 @@ def pair_head_split(batch, heads_kv, skv, sq, ratio, sms, causal):
     return max(
         s
         for s in range(1, model + 1)
-        if ratio % s == 0 and (s == 1 or grid * s <= _PAIR_HEAD_SPLIT_DENSE_WAVES * sms or ratio // s >= _PAIR_HEAD_SPLIT_MIN_HEADS)
+        if ratio % s == 0 and (s == 1 or grid < sms or grid * s <= _PAIR_HEAD_SPLIT_DENSE_WAVES * sms or ratio // s >= _PAIR_HEAD_SPLIT_MIN_HEADS)
     )
 
 
