@@ -49,7 +49,7 @@ def test_pair_workspace_layout():
     plane, strides, part = (4, 384, 2, 128), (384 * 256, 256, 128, 1), 4 * 4 * 384 * 2 * 128
     assert regions == ((0, (2, 8, 384), (8 * 384, 384, 1)), (24576, plane, strides), (24576 + part, plane, strides))
     assert total == 24576 + 2 * part + 240
-    for args in ((0, 3, 300), (2, 8, 300, 3, 2, 300, 128), (2, 8, 300, 2, 0, 300, 128)):
+    for args in ((0, 3, 300), (2, 8, 300, 17, 2, 300, 128), (2, 8, 300, 2, 0, 300, 128)):
         with pytest.raises(ValueError):
             pair_workspace_layout(*args)
 
