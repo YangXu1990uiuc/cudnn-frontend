@@ -278,8 +278,8 @@ class SdpaBwdDslSm100D128(SdpaBwdDsl):
         require(h == hk or self._implementation == PAIR, "grouped deterministic backward requires the accumulation envelope on a measured part")
         if self._implementation == PAIR:
             masked = self.is_causal or self.window_size_left is not None
-            sms = 0 if masked else multiprocessor_count(resolve_device(self.q_desc.device))
-            self._pair_split = pair_split(int(b), int(hk), int(sk), int(sq), int(h) // int(hk), sms, masked)
+            sms = multiprocessor_count(resolve_device(self.q_desc.device))
+            self._pair_split = pair_split(int(b), int(hk), int(sk), int(sq), int(h) // int(hk), sms, masked, bool(self.is_causal))
         self._is_supported = True
         return True
 

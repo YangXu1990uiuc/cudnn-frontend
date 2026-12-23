@@ -164,11 +164,15 @@ PAIR_SPLITS = (1, 2, 4)
 _PAIR_SPLIT_STEP_COST = 4.3
 
 
-def pair_split(batch, heads_kv, skv, sq, ratio, sms, masked=False):
-    """The q-range split of the pair's dK / dV kernel: the member of PAIR_SPLITS whose wave-quantization tail plus
-    partial traffic is lowest; 1 under a mask (its tiles are not uniform) or without a device SM count."""
-    if masked or not sms or sms <= 0:
+def pair_split(batch, heads_kv, skv, sq, ratio, sms, masked=False, causal=False):
+    """The split of the pair's dK / dV kernel; 1 without a device SM count.
+
+    Unmasked, the q-range split: the member of PAIR_SPLITS whose wave-quantization tail plus partial traffic is lowest.
+    Masked (causal or a left window), a split of the query-head group (:func:`pair_head_split`)."""
+    if not sms or sms <= 0:
         return 1
+    if masked:
+        return pair_head_split(batch, heads_kv, skv, sq, ratio, sms, causal)
     ctas = batch * heads_kv * ((skv + 127) // 128)
     steps = max(1, ratio * ((sq + 127) // 128))
 
@@ -180,13 +184,22 @@ def pair_split(batch, heads_kv, skv, sq, ratio, sms, masked=False):
     return min(PAIR_SPLITS, key=lambda split: (cost(split), split))
 
 
+def pair_head_split(batch, heads_kv, skv, sq, ratio, sms, causal):
+    """How many CTAs share each key tile of a masked graph, each walking ``ratio / split`` consecutive query heads: the
+    relay chain's makespan model over the pair's grid (top-left diagonal when causal). The split depends on the batch
+    count and sets the dK / dV summation order."""
+    if ratio <= 1:
+        return 1
+    return relay_group_splits(batch, heads_kv, sq, skv, 128, ratio, sms, 0 if causal else None)
+
+
 def pair_workspace_layout(batch, heads, sq, split=1, heads_kv=0, skv=0, d=0):
-    """The deterministic pair's scratch: the fp32 delta rows over the 128-row-rounded S_q and, under a q-range split, one
-    fp32 dV and one fp32 dK partial plane per (batch, split) over the 128-row-rounded S_kv."""
+    """The deterministic pair's scratch: the fp32 delta rows over the 128-row-rounded S_q and, under a split, one fp32 dV
+    and one fp32 dK partial plane per (batch, split) over the 128-row-rounded S_kv."""
     if any(type(n) is not int or n <= 0 for n in (batch, heads, sq)):
         raise ValueError("dense d128 workspace dimensions must be positive integers")
-    if split not in PAIR_SPLITS or (split > 1 and any(type(n) is not int or n <= 0 for n in (heads_kv, skv, d))):
-        raise ValueError("dense d128 q-range split requires positive KV dimensions")
+    if type(split) is not int or not 1 <= split <= 16 or (split > 1 and any(type(n) is not int or n <= 0 for n in (heads_kv, skv, d))):
+        raise ValueError("dense d128 split must be 1-16 with positive KV dimensions")
     rounded = (sq + 127) // 128 * 128
     regions = [(0, (batch, heads, rounded), (heads * rounded, rounded, 1))]
     total = 4 * batch * heads * rounded
