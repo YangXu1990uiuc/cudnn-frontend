@@ -4,6 +4,32 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM100 / SM103 / SM107 D64 / D128 deterministic pair: the masked head split (2026-12-23 PT)
+
+Under a causal mask or a left window, `sdpa_bwd_sm100_d128_pair` (20629) now splits each KV head's query-head group over
+several dK / dV CTAs and folds their FP32 partials in fixed plane order. The pair cases of
+`sdpa/frost/test_sdpa_bwd_d256_implementation_determinism.py` (causal S=257) take a split of 2 at GQA 4/2, so their dK / dV
+bytes change: the same partial sums fold in a different order. dQ and the MHA 4/4 cases keep their bytes. The hkv2 files
+under `c8aefc970ef3af15`, `98a778ce33bb9402` and `2916acaa3402817b` carry the new dK / dV hashes; their inputs, dQ and
+runtime fields are unchanged.
+
+- Independent reference: `sdpa/frost/test_sdpa_bwd_d128_pair_sm100.py::test_pair_head_split_matches_fp64` (causal, windowed,
+  ratio 6 at split 3, MQA 8; BF16 and FP16) passes against FP64.
+- `test_pair_head_split_replay_and_batch_isolation` checks replay and B3 against B1 slices by raw bytes at a fixed split
+  (MQA 8/1, S 1024 / 1153, split 4).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B200 (SM100, 148 SMs, 1000 W) | cuDNN 9.30.0, torch 2.14.1+cu130, CUDA 13.0, CuTe DSL 4.8.0 | `CUDNN_DETERMINISM_RECORD=<new dir> pytest -m L0 sdpa/frost/test_sdpa_bwd_d256_implementation_determinism.py -k pair`, then the same with `CUDNN_DETERMINISM_GOLDENS=<that dir>` in a fresh process | 8 recorded, 8 passed against them; hkv4 records and every dQ hash equal the checked-in goldens |
+| B300 (SM103, 148 SMs, 1100 W) | same | same | same |
+| GR100 (SM107, 216 SMs) | same | same | same |
+
+The records ran under driver 13050 (runtime keys `4454e0954b1dcfc7`, `7638ce16d5c43edb`, `d634113bbc56110d`). Their dK /
+dV hashes went into the existing keys (driver 13040 for B200 / B300; driver 13060 and 208 SMs for SM107, where the split is
+also 2). On every board the hkv4 records equal those goldens byte for byte.
+
+Not covered: general batch invariance (the split follows the batch).
+
 ### SM100 D128 multi-Q prefill with FP8 K/V: the converter warpgroup (2026-12-22 PT)
 
 `sdpa_fwd_sm100_d128_multi_q` widens E4M3/E5M2 K/V for FP16/BF16 Q in a fifth warpgroup that reads a ring of raw FP8
