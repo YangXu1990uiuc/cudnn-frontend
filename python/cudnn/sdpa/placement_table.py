@@ -958,9 +958,10 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
     # Backward. Study f16_bwd_transfer_20261129 (v2, pre-registered, fresh cells; B200 / B300 / 208-SM Rubin / A100 80GB / RTX PRO 6000):
     # f16 twins of the classes these bf16 studies lead ran 0.143-0.891 of develop's FE default per board and unit, worst 1.039, every class
     # at geomean <= 1.0. The other bf16-only backward studies changed no timed cell and stay bf16 only; sm80_bwd_square_*, sm120_bwd_*
-    # and sm121_* have native f16 studies.
+    # and sm121_* have native f16 studies. sm100_det_bwd_headsplit_20261223's f16 check: its 80 holdout cells re-timed in f16 on B200 / B300
+    # ran 0.529-0.897 of the backend-first default per class, worst 0.997.
     ("sdpa_bwd_sm80", "f16"): ("bf16", frozenset({"sm80_det_bwd_narrow_window_20261117"})),
-    ("sdpa_bwd_sm100_d128", "f16"): ("bf16", frozenset({"sm100_det_bwd_20261122"})),
+    ("sdpa_bwd_sm100_d128", "f16"): ("bf16", frozenset({"sm100_det_bwd_20261122", "sm100_det_bwd_headsplit_20261223"})),
     ("sdpa_bwd_sm100_d256", "f16"): ("bf16", frozenset({"sm100_d256_bwd_dense_20261122"})),
     ("sdpa_bwd_sm107", "f16"): ("bf16", frozenset({"sm107_d256_bwd_causal_v2_20261122"})),
     ("sdpa_bwd_sm120", "f16"): ("bf16", frozenset({"sm120_det_bwd_20261117"})),
