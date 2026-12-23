@@ -67,6 +67,9 @@ def test_pair_split_heuristic():
     assert 6 % pair_split(1, 1, 2048, 2048, 6, 148, masked=True, causal=True) == 0
     assert 32 % pair_split(1, 1, 1024, 1024, 32, 148, masked=True, causal=True) == 0 < pair_split(1, 1, 1024, 1024, 32, 148, masked=True, causal=True) <= 16
     assert pair_split(1, 8, 8192, 8192, 4, 0) == 1
+    for b, hkv, s, ratio in ((1, 8, 4096, 4), (2, 8, 2048, 4), (8, 2, 2048, 6), (4, 2, 8192, 16), (6, 2, 6144, 12), (1, 1, 1024, 16)):
+        grid, split = b * hkv * (s // 128), pair_split(b, hkv, s, s, ratio, 148, masked=True, causal=True)
+        assert split == 1 or (grid < 3 * 148 and (grid * split <= 2 * 148 or ratio // split >= 4))  # no split into one- or two-head CTAs on a full grid
     for masked in (False, True):  # a batch-invariance request gets the batch-1 split for every batch
         one = pair_split(1, 1, 1024, 1024, 16, 148, masked, masked)
         assert all(pair_split(b, 1, 1024, 1024, 16, 148, masked, masked, batch_invariant=True) == one for b in (1, 3, 64))

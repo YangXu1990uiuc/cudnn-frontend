@@ -188,15 +188,27 @@ def pair_split(batch, heads_kv, skv, sq, ratio, sms, masked=False, causal=False,
 
 
 PAIR_MAX_HEAD_SPLIT = 16
+# The makespan model prices no partial plane or fold, so past a few waves it still splits into CTAs that walk one or two
+# heads each and lose to split 1. Measured caps (B200 / B300): no split once the unsplit grid fills this many waves ...
+_PAIR_HEAD_SPLIT_MAX_WAVES = 3
+# ... and past this many waves of the split grid, each CTA keeps at least _PAIR_HEAD_SPLIT_MIN_HEADS query heads.
+_PAIR_HEAD_SPLIT_DENSE_WAVES = 2
+_PAIR_HEAD_SPLIT_MIN_HEADS = 4
 
 
 def pair_head_split(batch, heads_kv, skv, sq, ratio, sms, causal):
     """How many CTAs share each key tile of a masked graph, each walking ``ratio / split`` consecutive query heads: the
-    relay chain's makespan model over the pair's grid (top-left diagonal when causal). The split depends on the batch
-    count and sets the dK / dV summation order."""
-    if ratio <= 1:
+    relay chain's makespan model over the pair's grid (top-left diagonal when causal), capped where the split's partial
+    planes cost more than it balances. The split depends on the batch count and sets the dK / dV summation order."""
+    grid = batch * heads_kv * ((skv + 127) // 128)
+    if ratio <= 1 or grid >= _PAIR_HEAD_SPLIT_MAX_WAVES * sms:
         return 1
-    return relay_group_splits(batch, heads_kv, sq, skv, 128, ratio, sms, 0 if causal else None, PAIR_MAX_HEAD_SPLIT)
+    model = relay_group_splits(batch, heads_kv, sq, skv, 128, ratio, sms, 0 if causal else None, PAIR_MAX_HEAD_SPLIT)
+    return max(
+        s
+        for s in range(1, model + 1)
+        if ratio % s == 0 and (s == 1 or grid * s <= _PAIR_HEAD_SPLIT_DENSE_WAVES * sms or ratio // s >= _PAIR_HEAD_SPLIT_MIN_HEADS)
+    )
 
 
 def pair_workspace_layout(batch, heads, sq, split=1, heads_kv=0, skv=0, d=0):
