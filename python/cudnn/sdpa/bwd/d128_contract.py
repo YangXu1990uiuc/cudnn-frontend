@@ -184,13 +184,16 @@ def pair_split(batch, heads_kv, skv, sq, ratio, sms, masked=False, causal=False)
     return min(PAIR_SPLITS, key=lambda split: (cost(split), split))
 
 
+PAIR_MAX_HEAD_SPLIT = 16
+
+
 def pair_head_split(batch, heads_kv, skv, sq, ratio, sms, causal):
     """How many CTAs share each key tile of a masked graph, each walking ``ratio / split`` consecutive query heads: the
     relay chain's makespan model over the pair's grid (top-left diagonal when causal). The split depends on the batch
     count and sets the dK / dV summation order."""
     if ratio <= 1:
         return 1
-    return relay_group_splits(batch, heads_kv, sq, skv, 128, ratio, sms, 0 if causal else None)
+    return relay_group_splits(batch, heads_kv, sq, skv, 128, ratio, sms, 0 if causal else None, PAIR_MAX_HEAD_SPLIT)
 
 
 def pair_workspace_layout(batch, heads, sq, split=1, heads_kv=0, skv=0, d=0):
@@ -198,7 +201,7 @@ def pair_workspace_layout(batch, heads, sq, split=1, heads_kv=0, skv=0, d=0):
     and one fp32 dK partial plane per (batch, split) over the 128-row-rounded S_kv."""
     if any(type(n) is not int or n <= 0 for n in (batch, heads, sq)):
         raise ValueError("dense d128 workspace dimensions must be positive integers")
-    if type(split) is not int or not 1 <= split <= 16 or (split > 1 and any(type(n) is not int or n <= 0 for n in (heads_kv, skv, d))):
+    if type(split) is not int or not 1 <= split <= PAIR_MAX_HEAD_SPLIT or (split > 1 and any(type(n) is not int or n <= 0 for n in (heads_kv, skv, d))):
         raise ValueError("dense d128 split must be 1-16 with positive KV dimensions")
     rounded = (sq + 127) // 128 * 128
     regions = [(0, (batch, heads, rounded), (heads * rounded, rounded, 1))]
@@ -261,7 +264,7 @@ def _split_makespan(batch, kv_heads, sq, skv, d, ratio, splits, sms, diagonal_of
 
 
 @functools.lru_cache(maxsize=1024)
-def relay_group_splits(batch, kv_heads, sq, skv, d, ratio, sms, diagonal_offset=None):
+def relay_group_splits(batch, kv_heads, sq, skv, d, ratio, sms, diagonal_offset=None, max_split=None):
     """How many CTAs share each key tile, each walking ``ratio / splits`` of its query heads (a divisor of the ratio).
 
     Splitting fills a grid of ``batch * kv_heads * ceil(S_kv / 128)`` CTAs (twice that at D 256) that leaves SMs idle, and
@@ -272,7 +275,7 @@ def relay_group_splits(batch, kv_heads, sq, skv, d, ratio, sms, diagonal_offset=
         return 1
     if batch * kv_heads * relay_halves(d) * ((skv + 127) // 128) * ratio > _SPLIT_MAX_ITEMS:
         return 1
-    candidates = [s for s in range(1, ratio + 1) if ratio % s == 0]
+    candidates = [s for s in range(1, min(ratio, max_split or ratio) + 1) if ratio % s == 0]
     cost = {s: _split_makespan(batch, kv_heads, sq, skv, d, ratio, s, sms, diagonal_offset) for s in candidates}
     pick = min(candidates, key=lambda s: (cost[s], s))
     return pick if cost[pick] < _SPLIT_MIN_GAIN * cost[1] else 1

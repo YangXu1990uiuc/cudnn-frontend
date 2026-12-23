@@ -65,6 +65,7 @@ def test_pair_split_heuristic():
     assert pair_split(1, 1, 1024, 1024, 16, 148, masked=True, causal=True) in (2, 4, 8, 16)
     assert pair_split(1, 2, 1024, 1024, 1, 148, masked=True, causal=True) == 1
     assert 6 % pair_split(1, 1, 2048, 2048, 6, 148, masked=True, causal=True) == 0
+    assert 32 % pair_split(1, 1, 1024, 1024, 32, 148, masked=True, causal=True) == 0 < pair_split(1, 1, 1024, 1024, 32, 148, masked=True, causal=True) <= 16
     assert pair_split(1, 8, 8192, 8192, 4, 0) == 1
     assert pair_split(1, 1, 128, 128, 1, 148) == 1
 
