@@ -67,6 +67,9 @@ def test_pair_split_heuristic():
     assert 6 % pair_split(1, 1, 2048, 2048, 6, 148, masked=True, causal=True) == 0
     assert 32 % pair_split(1, 1, 1024, 1024, 32, 148, masked=True, causal=True) == 0 < pair_split(1, 1, 1024, 1024, 32, 148, masked=True, causal=True) <= 16
     assert pair_split(1, 8, 8192, 8192, 4, 0) == 1
+    for masked in (False, True):  # a batch-invariance request gets the batch-1 split for every batch
+        one = pair_split(1, 1, 1024, 1024, 16, 148, masked, masked)
+        assert all(pair_split(b, 1, 1024, 1024, 16, 148, masked, masked, batch_invariant=True) == one for b in (1, 3, 64))
     assert pair_split(1, 1, 128, 128, 1, 148) == 1
 
 

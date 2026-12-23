@@ -164,13 +164,16 @@ PAIR_SPLITS = (1, 2, 4)
 _PAIR_SPLIT_STEP_COST = 4.3
 
 
-def pair_split(batch, heads_kv, skv, sq, ratio, sms, masked=False, causal=False):
+def pair_split(batch, heads_kv, skv, sq, ratio, sms, masked=False, causal=False, batch_invariant=False):
     """The split of the pair's dK / dV kernel; 1 without a device SM count.
 
     Unmasked, the q-range split: the member of PAIR_SPLITS whose wave-quantization tail plus partial traffic is lowest.
-    Masked (causal or a left window), a split of the query-head group (:func:`pair_head_split`)."""
+    Masked (causal or a left window), a split of the query-head group (:func:`pair_head_split`). Either follows the batch,
+    so its bytes may change with the batch; a graph that requests batch invariance gets the batch-1 split for every batch."""
     if not sms or sms <= 0:
         return 1
+    if batch_invariant:
+        batch = 1
     if masked:
         return pair_head_split(batch, heads_kv, skv, sq, ratio, sms, causal)
     ctas = batch * heads_kv * ((skv + 127) // 128)
