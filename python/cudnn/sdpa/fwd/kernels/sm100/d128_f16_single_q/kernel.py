@@ -1367,12 +1367,26 @@ def _warp_gather_tile(slot_addr, pool, block_table_tensor, batch_idx, kv_head_id
     inline_ptx("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [$0];", write_only_types=[], read_only_args=[mbar_ptr])
 
 
+def _raw_gather_pages(block_table_tensor, batch_idx, n_pages_b, first_page_b, kv_tile):
+    """RAW_GATHER: this lane's share of one tile's page ids (slot ``32 r + lane`` in register ``r``; ``-1`` for a slot
+    outside the live pages), read before the slot wait so the block-table latency overlaps it."""
+    lane = cute.arch.lane_idx()
+    bt = cutlass.make_array_view(block_table_tensor)
+    slot0 = kv_tile * cutlass.Int32(TMA_GATHER_SLOTS)
+    held = []
+    for r in range(TMA_GATHER_SLOT_REGS):
+        slot = slot0 + lane + cutlass.Int32(32 * r)
+        live = (slot >= first_page_b) & (slot < n_pages_b)
+        held.append(_select_i32(live, cutlass.Int32(bt[batch_idx, _select_i32(live, slot, cutlass.Int32(0))]), cutlass.Int32(-1)))
+    return held
+
+
 @cute.jit
-def _warp_gather_raw_tile(slot_addr, pool, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile):
+def _warp_gather_raw_tile(slot_addr, pool, kv_head_idx, held):
     """RAW_GATHER: this lane's 16 B copies of one low-bit K or V tile into its raw slot; the caller hooks them to the slot's
     barrier. Writes what the raw row boxes write: key ``k``, granule ``g`` of subtile ``s`` at byte
-    ``s * TILE_N * RAW_SUB_BYTES + k * RAW_SUB_BYTES + swizzle_xor(k, 16 g)``. Dead keys and the page ids are handled as
-    in :func:`_warp_gather_tile`.
+    ``s * TILE_N * RAW_SUB_BYTES + k * RAW_SUB_BYTES + swizzle_xor(k, 16 g)``. ``held``: the tile's page ids from
+    :func:`_raw_gather_pages`; a key on a ``-1`` page copies nothing.
     """
     lane = cute.arch.lane_idx()
     col = lane % cutlass.Int32(RAW_GATHER_GRANS)
@@ -1383,13 +1397,6 @@ def _warp_gather_raw_tile(slot_addr, pool, block_table_tensor, batch_idx, kv_hea
     s_page_b = cutlass.Int64(pool.stride[0])
     s_row_b = cutlass.Int64(pool.stride[1])
     base = cutlass.Uint64(pool.iterator.toint() + kv_head_idx.to(cutlass.Int64) * pool.stride[2] + (col * cutlass.Int32(16)).to(cutlass.Int64))
-    bt = cutlass.make_array_view(block_table_tensor)
-    slot0 = kv_tile * cutlass.Int32(TMA_GATHER_SLOTS)
-    held = []
-    for r in cutlass.range_constexpr(TMA_GATHER_SLOT_REGS):
-        slot = slot0 + lane + cutlass.Int32(32 * r)
-        live = (slot >= first_page_b) & (slot < n_pages_b)
-        held.append(_select_i32(live, cutlass.Int32(bt[batch_idx, _select_i32(live, slot, cutlass.Int32(0))]), cutlass.Int32(-1)))
     dst_sub = slot_addr + (sub * cutlass.Int32(CFG.TILE_N * RAW_SUB_BYTES)).to(cutlass.Int64)
     for i in cutlass.range_constexpr(RAW_GATHER_KEYS_PER_LANE):
         key = key_off + cutlass.Int32(RAW_GATHER_KEY_STEP * i)
@@ -1433,7 +1440,19 @@ def _mixed_fp8_issue(
     src = _raw_tile(like, raw)
     if cutlass.const_expr(NVFP4_KV):
         _stage_block_scales(
-            sf, side, block_table, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, dense_row, tma_batch, sf_row, copy_bar.smem_ptr, pages
+            sf,
+            side,
+            block_table,
+            batch_idx,
+            kv_head_idx,
+            n_pages_b,
+            first_page_b,
+            kv_tile,
+            dense_row,
+            tma_batch,
+            sf_row,
+            copy_bar.smem_ptr,
+            None if RAW_GATHER else pages,
         )
         cute.arch.sync_warp()
     if cutlass.const_expr(th is not None):
@@ -1458,7 +1477,7 @@ def _mixed_fp8_issue(
     if cutlass.const_expr(RAW_GATHER):
         # Each lane's copies ride the barrier as one pending arrival; the warp sync orders every lane's hook before the
         # elected arrive that the phase counts.
-        _warp_gather_raw_tile(src.base.data_ptr().toint(), pool, block_table, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile)
+        _warp_gather_raw_tile(src.base.data_ptr().toint(), pool, kv_head_idx, pages)
         nvvm.inline_ptx("cp.async.mbarrier.arrive.shared.b64 [$0];", read_only_args=[copy_bar.smem_ptr.data_ptr()])
         cute.arch.sync_warp()
         copy_bar.arrive(n_bytes=0, pred=nvvm.elect_sync())
@@ -1756,6 +1775,10 @@ def _tmaldg_warp_group(
                     pages_k = pages_v = None
                     if cutlass.const_expr(PAGED_KV and not RAW_GATHER):
                         pages_k = _tile_pages(block_table_tensor, batch_idx, n_pages_b, first_page_b, kv_loop)
+                    if cutlass.const_expr(RAW_GATHER):
+                        # Both sides' page ids up front: one block-table round trip per tile, overlapping the K slot wait.
+                        pages_k = _raw_gather_pages(block_table_tensor, batch_idx, n_pages_b, first_page_b, kv_loop)
+                        pages_v = _raw_gather_pages(block_table_v_tensor, batch_idx, n_pages_b, first_page_b, kv_loop)
                     mb_raw_empty[raw_state.idx].wait(raw_state.phase)
                     _mixed_fp8_issue(
                         sK[0],
