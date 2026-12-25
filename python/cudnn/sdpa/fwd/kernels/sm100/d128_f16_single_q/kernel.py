@@ -453,9 +453,9 @@ TMA_GATHER = (
     and CFG.K_SWZ_BYTES == 128
     and CFG.V_SWZ_BYTES == 128
 )
-# Low-bit K/V over pages below 8 keys: the TMA-LDG warp's lanes copy each raw tile with 16 B cp.async in the layout the
-# raw row boxes write (64-element subtiles of TILE_N keys; RAW_SUB_BYTES-byte rows under that width's swizzle), hooked to
-# the raw slot's barrier like the side-scale copies. The converters read the slot with plain loads, so no proxy fence.
+# Low-bit K/V over pages below 8 keys: the TMA-LDG warp's lanes copy each key's row of each raw subtile (64-element
+# subtiles of TILE_N keys, RAW_SUB_BYTES bytes per key) with one bulk copy that completes bytes on the raw slot's barrier.
+# The slot is unswizzled (a key's subtile row is one contiguous run), and the converters read it that way.
 RAW_GATHER = PAGED_KV and PAGE_SIZE < 8 and LOW_BIT_KV and CFG.TILE_N == 128 and CFG.TILE_K == CFG.TILE_O and CFG.TILE_K in (64, 128)
 if PAGED_KV and PAGE_SIZE < 8 and not (TMA_GATHER or RAW_GATHER):
     raise ValueError(f"d128 single-Q: pages of {PAGE_SIZE} keys are gathered on the D64 / half D128 tile only")
@@ -466,9 +466,8 @@ TMA_GATHER_SLOTS = CFG.TILE_N // max(PAGE_SIZE, 1)
 TMA_GATHER_SLOT_REGS = max(TMA_GATHER_SLOTS // 32, 1)
 RAW_SUB_BYTES = 64 // KV_PACK
 RAW_SUB_GRANS = RAW_SUB_BYTES // 16
-RAW_GATHER_GRANS = CFG.TILE_K // KV_PACK // 16
-RAW_GATHER_KEY_STEP = 32 // RAW_GATHER_GRANS
-RAW_GATHER_KEYS_PER_LANE = CFG.TILE_N // RAW_GATHER_KEY_STEP
+RAW_GATHER_SUBS = CFG.TILE_K // KV_PACK // RAW_SUB_BYTES
+RAW_GATHER_KEYS_PER_LANE = CFG.TILE_N // 32
 
 
 @dataclass(frozen=True)
@@ -1368,21 +1367,18 @@ def _warp_gather_tile(slot_addr, pool, block_table_tensor, batch_idx, kv_head_id
 
 
 @cute.jit
-def _warp_gather_raw_tile(slot_addr, pool, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile):
-    """RAW_GATHER: this lane's 16 B copies of one low-bit K or V tile into its raw slot; the caller hooks them to the slot's
-    barrier. Writes what the raw row boxes write: key ``k``, granule ``g`` of subtile ``s`` at byte
-    ``s * TILE_N * RAW_SUB_BYTES + k * RAW_SUB_BYTES + swizzle_xor(k, 16 g)``. Dead keys and the page ids are handled as
-    in :func:`_warp_gather_tile`.
+def _warp_gather_raw_tile(slot_addr, pool, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, bar_addr):
+    """RAW_GATHER: this lane's bulk copies of one low-bit K or V tile into its raw slot, completing bytes on the slot's
+    barrier at ``bar_addr`` (each lane first adds its own copies' bytes to the barrier's expected count). Lane ``l`` takes
+    keys ``l + 32 i``; key ``k``'s row of subtile ``s`` lands at byte ``s * TILE_N * RAW_SUB_BYTES + k * RAW_SUB_BYTES``.
+    A key whose page slot is outside the live pages is zero-filled with plain stores instead. Page ids are read as in
+    :func:`_warp_gather_tile`.
     """
     lane = cute.arch.lane_idx()
-    col = lane % cutlass.Int32(RAW_GATHER_GRANS)
-    key_off = lane // cutlass.Int32(RAW_GATHER_GRANS)
-    sub = col // cutlass.Int32(RAW_SUB_GRANS)
-    gran = col % cutlass.Int32(RAW_SUB_GRANS)
     # One-byte storage: element strides are byte strides; kept 64-bit (a padded pool's pitch can exceed 32 bits).
     s_page_b = cutlass.Int64(pool.stride[0])
     s_row_b = cutlass.Int64(pool.stride[1])
-    base = cutlass.Uint64(pool.iterator.toint() + kv_head_idx.to(cutlass.Int64) * pool.stride[2] + (col * cutlass.Int32(16)).to(cutlass.Int64))
+    base = cutlass.Uint64(pool.iterator.toint() + kv_head_idx.to(cutlass.Int64) * pool.stride[2])
     bt = cutlass.make_array_view(block_table_tensor)
     slot0 = kv_tile * cutlass.Int32(TMA_GATHER_SLOTS)
     held = []
@@ -1390,17 +1386,37 @@ def _warp_gather_raw_tile(slot_addr, pool, block_table_tensor, batch_idx, kv_hea
         slot = slot0 + lane + cutlass.Int32(32 * r)
         live = (slot >= first_page_b) & (slot < n_pages_b)
         held.append(_select_i32(live, cutlass.Int32(bt[batch_idx, _select_i32(live, slot, cutlass.Int32(0))]), cutlass.Int32(-1)))
-    dst_sub = slot_addr + (sub * cutlass.Int32(CFG.TILE_N * RAW_SUB_BYTES)).to(cutlass.Int64)
+    pages = []
+    n_live = cutlass.Int32(0)
     for i in cutlass.range_constexpr(RAW_GATHER_KEYS_PER_LANE):
-        key = key_off + cutlass.Int32(RAW_GATHER_KEY_STEP * i)
-        page = cutlass.Int32(cute.arch.shuffle_sync(held[(RAW_GATHER_KEY_STEP * i) // (32 * PAGE_SIZE)], (key // cutlass.Int32(PAGE_SIZE)) % cutlass.Int32(32)))
-        live = page >= cutlass.Int32(0)
-        src = base + cutlass.Uint64(_select_i32(live, page, cutlass.Int32(0)).to(cutlass.Int64) * s_page_b)
+        key = lane + cutlass.Int32(32 * i)
+        page = cutlass.Int32(cute.arch.shuffle_sync(held[i // PAGE_SIZE], (key // cutlass.Int32(PAGE_SIZE)) % cutlass.Int32(32)))
+        pages.append(page)
+        n_live = n_live + _select_i32(page >= cutlass.Int32(0), cutlass.Int32(1), cutlass.Int32(0))
+    inline_ptx(
+        "mbarrier.expect_tx.shared::cta.b64 [$0], $1;",
+        write_only_types=[],
+        read_only_args=[bar_addr, n_live * cutlass.Int32(RAW_GATHER_SUBS * RAW_SUB_BYTES)],
+    )
+    # The slot's earlier zero-fills were generic-proxy stores; order them before this tile's async-proxy writes.
+    nvvm.fence_proxy("async.shared", space="cta")
+    for i in cutlass.range_constexpr(RAW_GATHER_KEYS_PER_LANE):
+        key = lane + cutlass.Int32(32 * i)
+        live = pages[i] >= cutlass.Int32(0)
+        row = base + cutlass.Uint64(_select_i32(live, pages[i], cutlass.Int32(0)).to(cutlass.Int64) * s_page_b)
         if cutlass.const_expr(PAGE_SIZE > 1):
-            src = src + cutlass.Uint64((key % cutlass.Int32(PAGE_SIZE)).to(cutlass.Int64) * s_row_b)
-        dst = dst_sub + (key * cutlass.Int32(RAW_SUB_BYTES) + swizzle_xor(key, gran * cutlass.Int32(16), RAW_SUB_BYTES, 1)).to(cutlass.Int64)
-        size = _select_i32(live, cutlass.Int32(16), cutlass.Int32(0))
-        inline_ptx("cp.async.cg.shared.global [$0], [$1], 16, $2;", write_only_types=[], read_only_args=[dst, src, size])
+            row = row + cutlass.Uint64((key % cutlass.Int32(PAGE_SIZE)).to(cutlass.Int64) * s_row_b)
+        for sub in cutlass.range_constexpr(RAW_GATHER_SUBS):
+            dst = slot_addr + (cutlass.Int32(sub * CFG.TILE_N * RAW_SUB_BYTES) + key * cutlass.Int32(RAW_SUB_BYTES)).to(cutlass.Int64)
+            src = row + cutlass.Uint64(sub * RAW_SUB_BYTES)
+            inline_ptx(
+                "{ .reg .pred p; .reg .b32 z; mov.b32 z, 0; setp.ne.b32 p, $3, 0; "
+                f"@p cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [$0], [$1], {RAW_SUB_BYTES}, [$2]; "
+                + "".join(f"@!p st.shared.v4.b32 [$0+{16 * g}], {{z, z, z, z}}; " for g in range(RAW_SUB_GRANS))
+                + "}",
+                write_only_types=[],
+                read_only_args=[dst, src, bar_addr, _select_i32(live, cutlass.Int32(1), cutlass.Int32(0))],
+            )
 
 
 @cute.jit
@@ -1456,10 +1472,11 @@ def _mixed_fp8_issue(
         )
         cute.arch.sync_warp()
     if cutlass.const_expr(RAW_GATHER):
-        # Each lane's copies ride the barrier as one pending arrival; the warp sync orders every lane's hook before the
-        # elected arrive that the phase counts.
-        _warp_gather_raw_tile(src.base.data_ptr().toint(), pool, block_table, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile)
-        nvvm.inline_ptx("cp.async.mbarrier.arrive.shared.b64 [$0];", read_only_args=[copy_bar.smem_ptr.data_ptr()])
+        # Each lane adds its copies' bytes to the barrier before issuing them; the warp sync orders every lane's expect_tx
+        # and zero-fill stores before the elected arrive that the phase counts.
+        _warp_gather_raw_tile(
+            src.base.data_ptr().toint(), pool, block_table, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, copy_bar.smem_ptr.data_ptr()
+        )
         cute.arch.sync_warp()
         copy_bar.arrive(n_bytes=0, pred=nvvm.elect_sync())
     else:
@@ -1514,9 +1531,19 @@ def _convert_warp_group(sK, sV, sKV_copy, mb_kv_copy, mb_raw_empty, raw_cmd, bar
                     chunks=CVT_CHUNKS,
                     part=part,
                     parts=CFG.CONVERT_WARPS,
+                    src_swizzled=not RAW_GATHER,
                 )
             else:
-                convert_fp8_smem_tile(replace(dst, base=raw_k), dst, CFG.K_SWZ_BYTES, STORAGE_DTYPE, chunks=CVT_CHUNKS, part=part, parts=CFG.CONVERT_WARPS)
+                convert_fp8_smem_tile(
+                    replace(dst, base=raw_k),
+                    dst,
+                    CFG.K_SWZ_BYTES,
+                    STORAGE_DTYPE,
+                    chunks=CVT_CHUNKS,
+                    part=part,
+                    parts=CFG.CONVERT_WARPS,
+                    src_swizzled=not RAW_GATHER,
+                )
             nvvm.fence_proxy("async.shared", space="cta")
             mb_raw_empty[raw_state.idx].arrive()
             bars.mb_k_full[kv_state.idx].arrive(cta_group=1, leader_cta_id=cutlass.Int32(0))
@@ -1543,9 +1570,19 @@ def _convert_warp_group(sK, sV, sKV_copy, mb_kv_copy, mb_raw_empty, raw_cmd, bar
                     sf_swizzled=V_SF_SWIZZLED,
                     part=part,
                     parts=CFG.CONVERT_WARPS,
+                    src_swizzled=not RAW_GATHER,
                 )
             else:
-                convert_fp8_smem_tile(replace(dst, base=raw_v), dst, CFG.V_SWZ_BYTES, STORAGE_DTYPE, chunks=CVT_CHUNKS, part=part, parts=CFG.CONVERT_WARPS)
+                convert_fp8_smem_tile(
+                    replace(dst, base=raw_v),
+                    dst,
+                    CFG.V_SWZ_BYTES,
+                    STORAGE_DTYPE,
+                    chunks=CVT_CHUNKS,
+                    part=part,
+                    parts=CFG.CONVERT_WARPS,
+                    src_swizzled=not RAW_GATHER,
+                )
             nvvm.fence_proxy("async.shared", space="cta")
             mb_raw_empty[raw_state.idx + cutlass.Int32(RAW_STAGES)].arrive()
             bars.mb_v_full[kv_state.idx].arrive(cta_group=1, leader_cta_id=cutlass.Int32(0))

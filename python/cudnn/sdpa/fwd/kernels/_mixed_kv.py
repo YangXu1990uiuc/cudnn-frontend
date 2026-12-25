@@ -101,6 +101,7 @@ def convert_fp8_smem_tile(
     parts: cutlass.Constexpr[int] = 1,
     via_f16: cutlass.Constexpr[bool] = False,
     alu: cutlass.Constexpr[bool] = False,
+    src_swizzled: cutlass.Constexpr[bool] = True,
 ):
     """Convert one byte-TMA tile to its corresponding half MMA SMEM layout.
 
@@ -116,6 +117,7 @@ def convert_fp8_smem_tile(
     split the slab (warp ``part`` takes every ``parts``-th 256-element row of groups).
     ``via_f16`` (strided form) widens BF16 through FP16, for targets without the direct conversion (SM90);
     ``alu`` (strided form) widens on the integer pipe (:func:`_alu_widen`).
+    ``src_swizzled`` False: the source subtiles are unswizzled (a key's bytes of a subtile contiguous, as row copies write).
     Called by all 32 lanes of each converting warp after TMA completion.
     The caller owns publication to the async consumer and the raw-slab reuse barrier.
     """
@@ -137,7 +139,10 @@ def convert_fp8_smem_tile(
             col = logical % cutlass.Int32(width)
             row = (logical // cutlass.Int32(width)) % cutlass.Int32(rows)
             outer = (logical // cutlass.Int32(width * rows)) * cutlass.Int32(width * rows)
-            s_ptr = src.base.subview(outer + row * cutlass.Int32(width) + swizzle_xor(row, col, width, 1)).data_ptr()
+            s_col = col
+            if cutlass.const_expr(src_swizzled):
+                s_col = swizzle_xor(row, col, width, 1)
+            s_ptr = src.base.subview(outer + row * cutlass.Int32(width) + s_col).data_ptr()
             d_ptr = dst.base.subview(outer + row * cutlass.Int32(width) + swizzle_xor(row, col, width, 2)).data_ptr()
             inline_ptx(_strided_asm(src.base.dtype, out_dtype, chunks, step, 2 * step, via_f16, alu), read_only_args=[s_ptr, d_ptr])
         return
@@ -149,7 +154,10 @@ def convert_fp8_smem_tile(
         col = logical % cutlass.Int32(width)
         row = (logical // cutlass.Int32(width)) % cutlass.Int32(rows)
         outer = (logical // cutlass.Int32(width * rows)) * cutlass.Int32(width * rows)
-        src_idx = outer + row * cutlass.Int32(width) + swizzle_xor(row, col, width, 1)
+        s_col = col
+        if cutlass.const_expr(src_swizzled):
+            s_col = swizzle_xor(row, col, width, 1)
+        src_idx = outer + row * cutlass.Int32(width) + s_col
         dst_idx = outer + row * cutlass.Int32(width) + swizzle_xor(row, col, width, 2)
         inline_ptx(
             _packed_asm(src.base.dtype, out_dtype),
@@ -253,6 +261,7 @@ def convert_nvfp4_smem_tile(
     sf_swizzled: cutlass.Constexpr[bool] = False,
     via_f16: cutlass.Constexpr[bool] = False,
     vals: cutlass.Constexpr[int] = 8,
+    src_swizzled: cutlass.Constexpr[bool] = True,
 ):
     """Widen one packed-FP4 byte-TMA tile into its half MMA SMEM layout, applying the E4M3 block scales.
 
@@ -263,7 +272,8 @@ def convert_nvfp4_smem_tile(
     128-bit store each, all eight in one 16-element block) spaced ``elems_per_stage / chunks`` apart, in one asm block
     (see :func:`_strided_asm`); ``parts`` warps split the slab (warp ``part`` takes every ``parts``-th 256-element row of
     groups; with ``vals == 16`` each group is a whole 16-value scale block and a row of groups 512 elements). ``via_f16`` decodes without the e2m1 / e4m3 -> bf16 conversions, which SM90 lacks. Called by all 32 lanes of
-    each converting warp after the raw tile and its scales are complete."""
+    each converting warp after the raw tile and its scales are complete. ``src_swizzled`` False: the source subtiles are
+    unswizzled (a key's bytes of a subtile contiguous, as row copies write)."""
     width = cutlass.const_expr(dst.tma_granu_elems)
     if cutlass.const_expr(width * 2 != dst_swizzle):
         raise ValueError("NVFP4 KV: destination swizzle must match the half-width TMA subtile")
@@ -285,7 +295,10 @@ def convert_nvfp4_smem_tile(
         col = logical % cutlass.Int32(width)
         row = (logical // cutlass.Int32(width)) % cutlass.Int32(rows)
         sub = logical // cutlass.Int32(width * rows)
-        src_idx = sub * cutlass.Int32(width * rows // 2) + row * cutlass.Int32(width // 2) + swizzle_xor(row, col // cutlass.Int32(2), width // 2, 1)
+        s_col = col // cutlass.Int32(2)
+        if cutlass.const_expr(src_swizzled):
+            s_col = swizzle_xor(row, col // cutlass.Int32(2), width // 2, 1)
+        src_idx = sub * cutlass.Int32(width * rows // 2) + row * cutlass.Int32(width // 2) + s_col
         dst_idx = sub * cutlass.Int32(width * rows) + row * cutlass.Int32(width) + swizzle_xor(row, col, width, 2)
         blk = (sub * cutlass.Int32(width) + col) // cutlass.Int32(16)
         if cutlass.const_expr(sf_swizzled):
