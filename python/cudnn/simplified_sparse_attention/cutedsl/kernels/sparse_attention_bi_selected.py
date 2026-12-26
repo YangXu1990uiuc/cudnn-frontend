@@ -270,7 +270,7 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
         mr = cute.make_rmem_tensor((REP,), F32)  # negated unscaled chunk max
         lc = cute.make_rmem_tensor((HPG,), F32)  # per-thread sums, live until published after the exp pass
         oc = cute.make_rmem_tensor((2 * REP,), F32)
-        Ow = cute.make_rmem_tensor((2 * REP,), F32)
+        Ow = cute.make_rmem_tensor((2 * HPG,), F32)  # running O of this thread's heads (walk), both depth halves
         sv = mc
         Mr = mc
         Lr = mc
@@ -504,13 +504,6 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
                     cute.copy(tld, thr_ld.partition_S(tv), frg)
                     for j in cutlass.range_constexpr(REP):
                         oc[ai * REP + j] = frg[j]
-                if cutlass.const_expr(MODE == WALK):
-                    if c != 0:
-                        for ai in cutlass.range_constexpr(2):
-                            tv = cute.make_tensor(tptr + (OR_COL + ai * HG + h0g + sg * REP), cute.make_layout((MT, REP), stride=(65536, 1)))
-                            cute.copy(tld, thr_ld.partition_S(tv), frg)
-                            for j in cutlass.range_constexpr(REP):
-                                Ow[ai * REP + j] = frg[j]
                 cute.arch.fence_view_async_tmem_load()
                 for j in cutlass.range_constexpr(REP):
                     h = h0g + sg * REP + j
@@ -522,24 +515,16 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
                         o0 = F32(0.0)
                         o1 = F32(0.0)
                         if c != 0:
-                            o0 = Ow[j]
-                            o1 = Ow[REP + j]
+                            o0 = Ow[sg * 2 * REP + j]
+                            o1 = Ow[sg * 2 * REP + REP + j]
                         # the O half of _fold, element for element
                         o0 = fp_rn.fma(oc[j], pv4[1], fp_rn.mul(o0, pv4[0]))
                         o1 = fp_rn.fma(oc[REP + j], pv4[1], fp_rn.mul(o1, pv4[0]))
                         if c == nch - 1:
                             mO[t, h, row] = fp_rn.mul(o0, pv4[2]).to(cutlass.BFloat16)
                             mO[t, h, MT + row] = fp_rn.mul(o1, pv4[2]).to(cutlass.BFloat16)
-                        Ow[j] = o0
-                        Ow[REP + j] = o1
-                if cutlass.const_expr(MODE == WALK):
-                    if c != nch - 1:
-                        for ai in cutlass.range_constexpr(2):
-                            for j in cutlass.range_constexpr(REP):
-                                sfrg[j] = Ow[ai * REP + j]
-                            tv = cute.make_tensor(tptr + (OR_COL + ai * HG + h0g + sg * REP), cute.make_layout((MT, REP), stride=(65536, 1)))
-                            cute.copy(tst, sfrg, thr_st.partition_D(tv))
-            cute.arch.fence_view_async_tmem_store()
+                        Ow[sg * 2 * REP + j] = o0
+                        Ow[sg * 2 * REP + REP + j] = o1
             cute.arch.fence_view_async_tmem_load()
         else:
             for j in cutlass.range_constexpr(HPG):
