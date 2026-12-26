@@ -53,7 +53,6 @@ AHEAD_SPLIT = 3
 WALK, SPLIT = 0, 1
 FIX_NT = 256
 PROD_NT = 128  # Hq96 producer warpgroup: index loads, gathers and ring bookkeeping (a whole warpgroup: the register budget rounds warps up to warpgroups)
-LAG = 2  # granules a producer thread keeps in flight before it marks the oldest full (needs LAG < ring slots)
 
 # Per-route geometry: (heads, tiles per chunk, ring slots, TMEM columns, dynamic shared memory bytes).
 # Hq32: S = CT * 32 columns, O_c = 2 * 32 after them; M / L / O live in registers.
@@ -247,7 +246,7 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
     fullb = mbar
     if cutlass.const_expr(WS):
         fullt = smem.allocate_tensor(cutlass.Int64, cute.make_layout(NS), byte_alignment=16)
-        fullb = fullt.iterator  # slot g % NS full: every producer thread's copies of granule g have landed
+        fullb = fullt.iterator  # slot g % NS full: every producer thread's copies of granule g have landed (cp.async-tracked arrivals)
 
     kp = sK.iterator
     sK8 = cute.make_tensor(kp, cute.make_layout((NS, 2, MT, 8, 8), stride=(MT * GD, MT * 64, 64, 8, 1)))
@@ -294,11 +293,7 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
                         _gather_granule_p(cpa, mK8, pIdx, u >> 1, u & 1, sK8, Gp % NS, ptid, False)
                     else:
                         _gather_granule_p(cpa, mV8, pIdx, (u - 2 * CT) >> 1, u & 1, sV8, Gp % NS, ptid, True)
-                    cute.arch.cp_async_commit_group()
-                    if Gp >= LAG:
-                        cute.arch.cp_async_wait_group(LAG)
-                        cute.arch.fence_view_async_shared()
-                        cute.arch.mbarrier_arrive(fullb + (Gp - LAG) % NS)
+                    cute.arch.cp_async_mbarrier_arrive_noinc(fullb + Gp % NS)
                     Gp = Gp + 1
                 pc = pc + 1
                 if pc >= pnch and pit + 1 < n_items:
@@ -308,12 +303,6 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
                     if pnch < 1:
                         pnch = 1
             cute.arch.cp_async_wait_group(0)
-            cute.arch.fence_view_async_shared()
-            k0 = Gp - LAG
-            if k0 < 0:
-                k0 = I32(0)
-            for k in cutlass.range(k0, Gp):
-                cute.arch.mbarrier_arrive(fullb + k % NS)
     if tidx < NT:
         tbar = pipeline.NamedBarrier(barrier_id=1, num_threads=NT)
         tmem = utils.TmemAllocator(barrier_for_retrieve=tbar)
@@ -548,6 +537,7 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
                 if warp_id == 0:
                     if cutlass.const_expr(WS):
                         cute.arch.mbarrier_wait(fullb + slot, (G // NS) % 2)
+                        cute.arch.fence_view_async_shared()
                     if cutlass.const_expr(g < 2 * CT):
                         for kb in cutlass.range_constexpr(GD // 16):
                             tmma_qk.set(tcgen05.Field.ACCUMULATE, not (g % 2 == 0 and kb == 0))
