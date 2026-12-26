@@ -153,19 +153,22 @@ def _gather_q_p(cpa, mQ8, t, sQ8, ptid, HG: cutlass.Constexpr):
         cute.copy(cpa, mQ8[t, c, None], sQ8[dc // 8, c // 32, dc % 8, None])
 
 
+PIDX = MT * 16 // PROD_NT  # producer copies (and key rows) per thread per tile
+
+
 @cute.jit
 def _gather_granule_p(cpa, mX8, pIdx, kt: cutlass.Constexpr, hh: cutlass.Constexpr, sX8, slot, ptid, IS_V: cutlass.Constexpr):
-    """The producer warp's copy of one granule: thread ptid moves rows ptid, ptid + 32, ... whole."""
-    for i in cutlass.range_constexpr(MT // PROD_NT):
-        r = i * PROD_NT + ptid
-        gi = pIdx[kt * (MT // PROD_NT) + i]
-        for qc in cutlass.range_constexpr(16):
-            q = qc // 8
-            ch = qc % 8
-            if cutlass.const_expr(IS_V):
-                cute.copy(cpa, mX8[gi, (hh * 2 + q) * 8 + ch, None], sX8[slot, q, ch, r, None])
-            else:
-                cute.copy(cpa, mX8[gi, (hh * 2 + q) * 8 + ch, None], sX8[slot, q, r, ch, None])
+    """The producer's copy of one granule: 16 consecutive threads move one key row's 256 contiguous bytes."""
+    for i in cutlass.range_constexpr(PIDX):
+        c = i * PROD_NT + ptid
+        r = c >> 4
+        q = (c >> 3) & 1
+        ch = c & 7
+        gi = pIdx[kt * PIDX + i]
+        if cutlass.const_expr(IS_V):
+            cute.copy(cpa, mX8[gi, (hh * 2 + q) * 8 + ch, None], sX8[slot, q, ch, r, None])
+        else:
+            cute.copy(cpa, mX8[gi, (hh * 2 + q) * 8 + ch, None], sX8[slot, q, r, ch, None])
 
 
 @cute.jit
@@ -270,7 +273,7 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
         if tidx >= NT:
             # ---------------- producer warp: the same item walk, granule by granule ----------------
             ptid = tidx - NT
-            pIdx = cute.make_rmem_tensor((CT * (MT // PROD_NT),), I32)
+            pIdx = cute.make_rmem_tensor((CT * PIDX,), I32)
             pt = t
             pc = c
             pnch = (_imin(mVlen[pt], NCH * CHUNK) + (CHUNK - 1)) // CHUNK
@@ -279,8 +282,8 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
             Gp = I32(0)
             for pit in cutlass.range(n_items):
                 for kt in cutlass.range_constexpr(CT):
-                    for i in cutlass.range_constexpr(MT // PROD_NT):
-                        pIdx[kt * (MT // PROD_NT) + i] = mIdx[pt, pc * CHUNK + kt * MT + i * PROD_NT + ptid]
+                    for i in cutlass.range_constexpr(PIDX):
+                        pIdx[kt * PIDX + i] = mIdx[pt, pc * CHUNK + kt * MT + ((i * PROD_NT + ptid) >> 4)]
                 for u in cutlass.range_constexpr(NGI):
                     if Gp >= NS:
                         cute.arch.mbarrier_wait(mbar + Gp % NS, ((Gp - NS) // NS) % 2)
