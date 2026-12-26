@@ -174,6 +174,17 @@ def _gather_granule_p(cpa, mX8, pIdx, kt: cutlass.Constexpr, hh: cutlass.Constex
 
 
 @cute.jit
+def _produce(cpa, mX8, pIdx, sX8, mbar, fullb, Gp, ptid, IS_V: cutlass.Constexpr, CT: cutlass.Constexpr, NS: cutlass.Constexpr):
+    """The 2 * CT granules of one item's K (or V), ring granules Gp .. Gp + 2 * CT - 1."""
+    for u in cutlass.range_constexpr(2 * CT):
+        gq = Gp + u
+        if gq >= NS:
+            cute.arch.mbarrier_wait(mbar + gq % NS, ((gq - NS) // NS) % 2)
+        _gather_granule_p(cpa, mX8, pIdx, u >> 1, u & 1, sX8, gq % NS, ptid, IS_V)
+        cute.arch.cp_async_mbarrier_arrive_noinc(fullb + gq % NS)
+
+
+@cute.jit
 def _pidx(kt, h, row, HG: cutlass.Constexpr):
     """Flat REP-vector index of P^T[kt][row, h .. h + REP) in the MN-major operand layout (32-head swizzle atoms)."""
     return (kt * (HG * MT) + (h // 32) * (32 * MT) + row * 32 + h % 32) // REP
@@ -192,7 +203,9 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
     OR_COL = 2 * HG  # running O (BIG only)
     NCH = mIdx.shape[1] // CHUNK
     AHEAD = AHEAD_WALK if MODE == WALK else AHEAD_SPLIT
-    WS = BIG  # Hq96: a producer warp gathers; the NT compute threads never issue a copy
+    WS = BIG  # Hq96: a producer warpgroup gathers; the NT compute threads never issue a copy
+    # Hq96: two S / O_c TMEM buffers (item i uses buffer i % 2), so QK of item i + 1 runs during the softmax of item i
+    SB = 256
 
     tidx, _, _ = cute.arch.thread_idx()
     blk, _, _ = cute.arch.block_idx()
@@ -282,30 +295,47 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
             pnch = (_imin(mVlen[pt], NCH * CHUNK) + (CHUNK - 1)) // CHUNK
             if pnch < 1:
                 pnch = 1
+            # ring order: K(0), then per item i: K(i + 1), V(i) -- the consumer issues QK(i + 1) before PV(i)
+            pNxt = cute.make_rmem_tensor((CT * PIDX,), I32)
             Gp = I32(0)
-            for pit in cutlass.range(n_items):
+            if n_items > 0:
                 for kt in cutlass.range_constexpr(CT):
                     for i in cutlass.range_constexpr(PIDX):
                         pIdx[kt * PIDX + i] = mIdx[pt, pc * CHUNK + kt * MT + (ptid >> 1) + i * (PROD_NT // 2)]
-                for u in cutlass.range_constexpr(NGI):
-                    if Gp >= NS:
-                        cute.arch.mbarrier_wait(mbar + Gp % NS, ((Gp - NS) // NS) % 2)
-                    if cutlass.const_expr(u == 0):
-                        if pit == 0 or pc == 0:
-                            _gather_q_p(cpa, mQ8, pt, sQ8, ptid, HG)
-                    if cutlass.const_expr(u < 2 * CT):
-                        _gather_granule_p(cpa, mK8, pIdx, u >> 1, u & 1, sK8, Gp % NS, ptid, False)
-                    else:
-                        _gather_granule_p(cpa, mV8, pIdx, (u - 2 * CT) >> 1, u & 1, sV8, Gp % NS, ptid, True)
-                    cute.arch.cp_async_mbarrier_arrive_noinc(fullb + Gp % NS)
-                    Gp = Gp + 1
-                pc = pc + 1
-                if pc >= pnch and pit + 1 < n_items:
-                    pc = I32(0)
-                    pt = pt + 1
-                    pnch = (_imin(mVlen[pt], NCH * CHUNK) + (CHUNK - 1)) // CHUNK
-                    if pnch < 1:
-                        pnch = 1
+                _gather_q_p(cpa, mQ8, pt, sQ8, ptid, HG)
+                _produce(cpa, mK8, pIdx, sK8, mbar, fullb, Gp, ptid, False, CT, NS)
+                Gp = Gp + 2 * CT
+            for pit in cutlass.range(n_items):
+                ptn = pt
+                pcn = pc + 1
+                if pcn >= pnch:
+                    pcn = I32(0)
+                    ptn = pt + 1
+                if pit + 1 < n_items:
+                    for kt in cutlass.range_constexpr(CT):
+                        for i in cutlass.range_constexpr(PIDX):
+                            pNxt[kt * PIDX + i] = mIdx[ptn, pcn * CHUNK + kt * MT + (ptid >> 1) + i * (PROD_NT // 2)]
+                    # a new row's Q overwrites sQ once every QK(pit) MMA has completed: for pit > 0 the slot of the
+                    # first V(pit - 1) granule (commits complete in issue order); for pit == 0 the last K(0) granule
+                    if pcn == 0:
+                        kl = Gp - NS
+                        if pit == 0:
+                            kl = Gp - 1
+                        cute.arch.mbarrier_wait(mbar + kl % NS, (kl // NS) % 2)
+                        _gather_q_p(cpa, mQ8, ptn, sQ8, ptid, HG)
+                    _produce(cpa, mK8, pNxt, sK8, mbar, fullb, Gp, ptid, False, CT, NS)
+                    Gp = Gp + 2 * CT
+                _produce(cpa, mV8, pIdx, sV8, mbar, fullb, Gp, ptid, True, CT, NS)
+                Gp = Gp + 2 * CT
+                if pit + 1 < n_items:
+                    for k in cutlass.range_constexpr(CT * PIDX):
+                        pIdx[k] = pNxt[k]
+                    if ptn != pt:
+                        pt = ptn
+                        pnch = (_imin(mVlen[pt], NCH * CHUNK) + (CHUNK - 1)) // CHUNK
+                        if pnch < 1:
+                            pnch = 1
+                    pc = pcn
             cute.arch.cp_async_wait_group(0)
     if tidx < NT:
         if cutlass.const_expr(WS):
@@ -380,6 +410,7 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
         if nch < 1:
             nch = 1
         G = I32(0)  # granules consumed so far; granule G lives in ring slot G % NS
+        Gs = I32(0)  # WS: last ring granule of QK(0)
         # Hq96: thread h < HG owns head h's chunk max, running M and running L (one scalar fold per head)
         mch_h = F32(NEG)
         Mh = F32(NEG)
@@ -401,6 +432,9 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
                 tn = t + 1
                 cn = 0
             cbase = c * CHUNK
+            sbuf = 0
+            if cutlass.const_expr(WS):
+                sbuf = (it % 2) * SB
             if cutlass.const_expr(MODE == WALK and not WS):
                 if has_next:
                     _load_indices(mIdx, tn, cn, rNxt, tidx, CT)
@@ -421,7 +455,43 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
 
                 if cutlass.const_expr(g == 2 * CT):
                     # ---------------- softmax of the chunk (S complete once the last QK granule's MMA is) ----------------
-                    cute.arch.mbarrier_wait(mbar + (G - 1) % NS, ((G - 1) // NS) % 2)
+                    if cutlass.const_expr(WS):
+                        # QK of item i + 1 (and of item 0 first) is issued as soon as its K granules land
+                        for nx in cutlass.range_constexpr(2):
+                            issue = has_next
+                            boff = SB - sbuf
+                            if cutlass.const_expr(nx == 0):
+                                issue = it == 0
+                                boff = sbuf
+                            if issue:
+                                if warp_id == 0:
+                                    tSq = cute.make_tensor(tptr + boff, tS.layout)
+                                    for gk in cutlass.range_constexpr(2 * CT):
+                                        gq = G + gk
+                                        cute.arch.mbarrier_wait(fullb + gq % NS, (gq // NS) % 2)
+                                        cute.arch.fence_view_async_shared()
+                                        for kb in cutlass.range_constexpr(GD // 16):
+                                            tmma_qk.set(tcgen05.Field.ACCUMULATE, not (gk % 2 == 0 and kb == 0))
+                                            cute.gemm(
+                                                tmma_qk,
+                                                tSq[None, None, None, gk // 2],
+                                                tCrK[None, None, kb, gq % NS],
+                                                tCrQ[None, None, (gk % 2) * (GD // 16) + kb, 0],
+                                                tSq[None, None, None, gk // 2],
+                                            )
+                                        with cute.arch.elect_one():
+                                            tcgen05.commit(mbar + gq % NS)
+                                G = G + 2 * CT
+                                if cutlass.const_expr(nx == 0):
+                                    Gs = G - 1
+                            if cutlass.const_expr(nx == 0):
+                                # S(i > 0) completed before PV(i - 1), which the previous fold waited for (in-order commits)
+                                if it == 0:
+                                    cute.arch.mbarrier_wait(mbar + Gs % NS, (Gs // NS) % 2)
+                                    # every compute warp has seen S(0) before QK(1) can complete on the same slots
+                                    cbar()
+                    else:
+                        cute.arch.mbarrier_wait(mbar + (G - 1) % NS, ((G - 1) // NS) % 2)
                     if cutlass.const_expr(BIG):
                         # max pass: S read straight from TMEM, REP heads at a time
                         for sg in cutlass.range_constexpr(NSUB):
@@ -429,7 +499,7 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
                                 mc[j] = F32(NEG)
                             for kt in cutlass.range_constexpr(CT):
                                 live = cbase + kt * MT + row < vlen
-                                tv = cute.make_tensor(tptr + (kt * HG + h0g + sg * REP), cute.make_layout((MT, REP), stride=(65536, 1)))
+                                tv = cute.make_tensor(tptr + (sbuf + kt * HG + h0g + sg * REP), cute.make_layout((MT, REP), stride=(65536, 1)))
                                 cute.copy(tld, thr_ld.partition_S(tv), frg)
                                 for j in cutlass.range_constexpr(REP):
                                     if live:
@@ -449,7 +519,7 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
                                 lc[sg * REP + j] = F32(0.0)
                             for kt in cutlass.range_constexpr(CT):
                                 live = cbase + kt * MT + row < vlen
-                                tv = cute.make_tensor(tptr + (kt * HG + h0g + sg * REP), cute.make_layout((MT, REP), stride=(65536, 1)))
+                                tv = cute.make_tensor(tptr + (sbuf + kt * HG + h0g + sg * REP), cute.make_layout((MT, REP), stride=(65536, 1)))
                                 cute.copy(tld, thr_ld.partition_S(tv), frg)
                                 for j in cutlass.range_constexpr(0, REP, 2):
                                     p0 = F32(0.0)
@@ -535,36 +605,49 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
                         # P is complete in shared memory before the first PV MMA reads it
                         cute.arch.fence_view_async_shared()
                         cbar()
+                        if warp_id == 0:
+                            tO0b = cute.make_tensor(tptr + (sbuf + O_COL), tO0.layout)
+                            tO1b = cute.make_tensor(tptr + (sbuf + O_COL + HG), tO1.layout)
+                            for v in cutlass.range_constexpr(2 * CT):
+                                gq = G + v
+                                cute.arch.mbarrier_wait(fullb + gq % NS, (gq // NS) % 2)
+                                cute.arch.fence_view_async_shared()
+                                for kb in cutlass.range_constexpr(MT // 16):
+                                    tmma_pv.set(tcgen05.Field.ACCUMULATE, not (v // 2 == 0 and kb == 0))
+                                    if cutlass.const_expr(v % 2 == 0):
+                                        cute.gemm(tmma_pv, tO0b, tCrV[None, None, kb, gq % NS], tCrP[None, None, kb, v // 2], tO0b)
+                                    else:
+                                        cute.gemm(tmma_pv, tO1b, tCrV[None, None, kb, gq % NS], tCrP[None, None, kb, v // 2], tO1b)
+                                with cute.arch.elect_one():
+                                    tcgen05.commit(mbar + gq % NS)
+                        G = G + 2 * CT
                 else:
                     cute.arch.cp_async_wait_group(AHEAD)
                     cute.arch.fence_view_async_shared()
                     cute.arch.barrier()
-                slot = G % NS
-                if warp_id == 0:
-                    if cutlass.const_expr(WS):
-                        cute.arch.mbarrier_wait(fullb + slot, (G // NS) % 2)
-                        cute.arch.fence_view_async_shared()
-                    if cutlass.const_expr(g < 2 * CT):
-                        for kb in cutlass.range_constexpr(GD // 16):
-                            tmma_qk.set(tcgen05.Field.ACCUMULATE, not (g % 2 == 0 and kb == 0))
-                            cute.gemm(
-                                tmma_qk,
-                                tS[None, None, None, g // 2],
-                                tCrK[None, None, kb, slot],
-                                tCrQ[None, None, (g % 2) * (GD // 16) + kb, 0],
-                                tS[None, None, None, g // 2],
-                            )
-                    else:
-                        v = g - 2 * CT
-                        for kb in cutlass.range_constexpr(MT // 16):
-                            tmma_pv.set(tcgen05.Field.ACCUMULATE, not (v // 2 == 0 and kb == 0))
-                            if cutlass.const_expr(v % 2 == 0):
-                                cute.gemm(tmma_pv, tO0, tCrV[None, None, kb, slot], tCrP[None, None, kb, v // 2], tO0)
-                            else:
-                                cute.gemm(tmma_pv, tO1, tCrV[None, None, kb, slot], tCrP[None, None, kb, v // 2], tO1)
-                    with cute.arch.elect_one():
-                        tcgen05.commit(mbar + slot)
-                G = G + 1
+                    slot = G % NS
+                    if warp_id == 0:
+                        if cutlass.const_expr(g < 2 * CT):
+                            for kb in cutlass.range_constexpr(GD // 16):
+                                tmma_qk.set(tcgen05.Field.ACCUMULATE, not (g % 2 == 0 and kb == 0))
+                                cute.gemm(
+                                    tmma_qk,
+                                    tS[None, None, None, g // 2],
+                                    tCrK[None, None, kb, slot],
+                                    tCrQ[None, None, (g % 2) * (GD // 16) + kb, 0],
+                                    tS[None, None, None, g // 2],
+                                )
+                        else:
+                            v = g - 2 * CT
+                            for kb in cutlass.range_constexpr(MT // 16):
+                                tmma_pv.set(tcgen05.Field.ACCUMULATE, not (v // 2 == 0 and kb == 0))
+                                if cutlass.const_expr(v % 2 == 0):
+                                    cute.gemm(tmma_pv, tO0, tCrV[None, None, kb, slot], tCrP[None, None, kb, v // 2], tO0)
+                                else:
+                                    cute.gemm(tmma_pv, tO1, tCrV[None, None, kb, slot], tCrP[None, None, kb, v // 2], tO1)
+                        with cute.arch.elect_one():
+                            tcgen05.commit(mbar + slot)
+                    G = G + 1
 
             # ---------------- O_c complete: fold or store ----------------
             cute.arch.mbarrier_wait(mbar + (G - 1) % NS, ((G - 1) // NS) % 2)
@@ -591,7 +674,7 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
                 cbar()
                 for sg in cutlass.range_constexpr(NSUB):
                     for ai in cutlass.range_constexpr(2):
-                        tv = cute.make_tensor(tptr + (O_COL + ai * HG + h0g + sg * REP), cute.make_layout((MT, REP), stride=(65536, 1)))
+                        tv = cute.make_tensor(tptr + (sbuf + O_COL + ai * HG + h0g + sg * REP), cute.make_layout((MT, REP), stride=(65536, 1)))
                         cute.copy(tld, thr_ld.partition_S(tv), frg)
                         for j in cutlass.range_constexpr(REP):
                             oc[ai * REP + j] = frg[j]
