@@ -52,6 +52,7 @@ AHEAD_WALK = 2  # granules issued ahead of the one being consumed (a pipeline kn
 AHEAD_SPLIT = 3
 WALK, SPLIT = 0, 1
 FIX_NT = 256
+PROD_REGS, COMP_REGS = 64, 104  # setmaxnreg split of the 640 * 96 registers allocated at launch (512 * 104 + 128 * 64 fits)
 PROD_NT = 128  # Hq96 producer warpgroup: index loads, gathers and ring bookkeeping (a whole warpgroup: the register budget rounds warps up to warpgroups)
 
 # Per-route geometry: (heads, tiles per chunk, ring slots, TMEM columns, dynamic shared memory bytes).
@@ -152,22 +153,24 @@ def _gather_q_p(cpa, mQ8, t, sQ8, ptid, HG: cutlass.Constexpr):
         cute.copy(cpa, mQ8[t, c, None], sQ8[dc // 8, c // 32, dc % 8, None])
 
 
-PIDX = MT * 16 // PROD_NT  # producer copies (and key rows) per thread per tile
+PIDX = MT * 2 // PROD_NT  # key rows per producer thread per tile (two threads per row)
 
 
 @cute.jit
 def _gather_granule_p(cpa, mX8, pIdx, kt: cutlass.Constexpr, hh: cutlass.Constexpr, sX8, slot, ptid, IS_V: cutlass.Constexpr):
-    """The producer's copy of one granule: 16 consecutive threads move one key row's 256 contiguous bytes."""
-    for i in cutlass.range_constexpr(PIDX):
-        c = i * PROD_NT + ptid
-        r = c >> 4
-        q = (c >> 3) & 1
-        ch = c & 7
-        gi = pIdx[kt * PIDX + i]
-        if cutlass.const_expr(IS_V):
-            cute.copy(cpa, mX8[gi, (hh * 2 + q) * 8 + ch, None], sX8[slot, q, ch, r, None])
-        else:
-            cute.copy(cpa, mX8[gi, (hh * 2 + q) * 8 + ch, None], sX8[slot, q, r, ch, None])
+    """The producer's copy of one granule: a thread pair moves 32 contiguous bytes of one key row per copy, so each
+    warp-wide copy reads whole sectors while a thread holds only PIDX row indices per tile."""
+    for j in cutlass.range_constexpr(PIDX):
+        r = (ptid >> 1) + j * (PROD_NT // 2)
+        gi = pIdx[kt * PIDX + j]
+        for k in cutlass.range_constexpr(8):
+            cc = 2 * k + (ptid & 1)
+            q = cc >> 3
+            ch = cc & 7
+            if cutlass.const_expr(IS_V):
+                cute.copy(cpa, mX8[gi, (hh * 2 + q) * 8 + ch, None], sX8[slot, q, ch, r, None])
+            else:
+                cute.copy(cpa, mX8[gi, (hh * 2 + q) * 8 + ch, None], sX8[slot, q, r, ch, None])
 
 
 @cute.jit
@@ -271,6 +274,7 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
     if cutlass.const_expr(WS):
         if tidx >= NT:
             # ---------------- producer warp: the same item walk, granule by granule ----------------
+            cute.arch.setmaxregister_decrease(PROD_REGS)
             ptid = tidx - NT
             pIdx = cute.make_rmem_tensor((CT * PIDX,), I32)
             pt = t
@@ -282,7 +286,7 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
             for pit in cutlass.range(n_items):
                 for kt in cutlass.range_constexpr(CT):
                     for i in cutlass.range_constexpr(PIDX):
-                        pIdx[kt * PIDX + i] = mIdx[pt, pc * CHUNK + kt * MT + ((i * PROD_NT + ptid) >> 4)]
+                        pIdx[kt * PIDX + i] = mIdx[pt, pc * CHUNK + kt * MT + (ptid >> 1) + i * (PROD_NT // 2)]
                 for u in cutlass.range_constexpr(NGI):
                     if Gp >= NS:
                         cute.arch.mbarrier_wait(mbar + Gp % NS, ((Gp - NS) // NS) % 2)
@@ -304,6 +308,8 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
                         pnch = 1
             cute.arch.cp_async_wait_group(0)
     if tidx < NT:
+        if cutlass.const_expr(WS):
+            cute.arch.setmaxregister_increase(COMP_REGS)
         tbar = pipeline.NamedBarrier(barrier_id=1, num_threads=NT)
         tmem = utils.TmemAllocator(barrier_for_retrieve=tbar)
         tmem.allocate(TCOLS)
