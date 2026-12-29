@@ -16,7 +16,8 @@ frontend commit whose default FROST plan ``fr`` prices. ``fe_timed`` says whethe
 or, where the timed revision is not a recorded commit, only the tree that replayed dispatch and confirmed the plan. A
 cell without them is refused: a timing is only evidence for the backend it was taken on (a newer backend can make a
 FROST lead stale). Facts carry ``backend_lead_engine``, the engine
-of the backend leg's plan, where the source record kept it, so rules that read it are scored on the engine that was timed.
+of the backend leg's plan, where the source record kept it, so rules that read it are scored on the engine that was timed;
+likewise ``cudnn.backend_version`` reads the cell's ``backend`` while it is priced.
 
 For each cell the test asks the family's ``propose`` which leg runs first and prices it: regret = t(leg) / min(be, fr).
 
@@ -39,6 +40,7 @@ studies or cells merge line by line. A shard's first line is its meta, every lat
 ``near_best_cells.py`` (``shard``), not by hand.
 """
 
+import contextlib
 import functools
 import gzip
 import json
@@ -192,6 +194,19 @@ def backend_tier(cell):
     return f"be<={oldest}" if tuple(int(x) for x in cell["backend"].split(".")[:2]) <= OLDEST_BACKEND else f"be>{oldest}"
 
 
+@contextlib.contextmanager
+def timed_backend(cell):
+    """``cudnn.backend_version`` reads the backend the cell's legs were timed on, so a rule gated on the backend version
+    is priced on that backend whatever backend the suite loads."""
+    major, minor, patch = (int(x) for x in (cell["backend"].split(".") + ["0", "0"])[:3])
+    saved = cudnn.backend_version
+    cudnn.backend_version = lambda: major * 10000 + minor * 100 + patch
+    try:
+        yield
+    finally:
+        cudnn.backend_version = saved
+
+
 def _geomean(xs):
     return math.exp(sum(map(math.log, xs)) / len(xs))
 
@@ -216,7 +231,8 @@ def score(by_class, leg=first_leg):
     for key, cells in sorted(by_class.items()):
         regrets, over, stale = [], [], []
         for cell in cells:
-            verdict, plan = leg(_facts(cell["facts"]), cell["dir"])
+            with timed_backend(cell):
+                verdict, plan = leg(_facts(cell["facts"]), cell["dir"])
             if verdict == "frost" and plan != cell["plan"]:
                 stale.append((plan, cell["plan"], _shape(cell)))
                 continue
@@ -235,7 +251,8 @@ def reprice_due(by_class, leg=first_leg):
     due = []
     for cells in by_class.values():
         for cell in cells:
-            verdict, plan = leg(_facts(cell["facts"]), cell["dir"])
+            with timed_backend(cell):
+                verdict, plan = leg(_facts(cell["facts"]), cell["dir"])
             if verdict == "backend" and plan != cell["plan"]:
                 due.append((plan, cell["plan"], _shape(cell)))
     return due
